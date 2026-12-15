@@ -184,6 +184,19 @@ public:
     bool presenceBusy = false;
     int presenceTick = 0;
     std::string lastPresenceKey;
+    int session = 0;
+    bool baselineSettings = false;
+
+    // arrows/icons at the screen edge for people who are far away
+    struct HudItem {
+        Ref<CCNode> root;
+        Ref<SimplePlayer> icon;
+        Ref<CCLabelBMFont> label;
+        Ref<CCDrawNode> arrow;
+        int iconId = -1;
+    };
+    Ref<CCNode> hud;
+    std::unordered_map<std::string, HudItem> hudItems;
 
     void track(GameObject* obj, std::string const& id) {
         byId[id] = obj;
@@ -228,6 +241,9 @@ public:
         }
         icons.clear();
         iconIds.clear();
+        if (hud) hud->removeFromParent();
+        hud = nullptr;
+        hudItems.clear();
     }
 
     void poll() {
@@ -241,6 +257,9 @@ public:
             busy = false;
             if (!active) return;
             if (!res.ok()) return; // server asleep or no internet: just retry
+            if (auto ed = LevelEditorLayer::get()) {
+                if ((int)ed->m_playbackMode != 0) return; // preview running: handle messages afterwards
+            }
             auto json = res.json();
             if (json.isErr()) return;
             auto value = json.unwrap();
@@ -614,7 +633,7 @@ public:
         for (auto const& [cid, pr] : peers) {
             // each person is drawn in their own player color
             ccColor4F col = {pr.c1.r / 255.f, pr.c1.g / 255.f, pr.c1.b / 255.f, 1.f};
-            ccColor4F fill = {col.r, col.g, col.b, 0.18f};
+            ccColor4F fill = {col.r * 0.18f, col.g * 0.18f, col.b * 0.18f, 0.18f}; // premultiplied
 
             for (auto const& oid : pr.sel) {
                 auto it = byId.find(oid);
@@ -637,9 +656,10 @@ public:
                     ccp(c.x - hw, c.y - hh), ccp(c.x + hw, c.y - hh),
                     ccp(c.x + hw, c.y + hh), ccp(c.x - hw, c.y + hh)
                 };
-                ccColor4F edge = {col.r, col.g, col.b, 0.55f};
-                ccColor4F tint = {col.r, col.g, col.b, 0.05f};
-                overlay->drawPolygon(rect, 4, tint, 2.f, edge);
+                ccColor4F white = {1.f, 1.f, 1.f, 1.f};
+                ccColor4F none = {0.f, 0.f, 0.f, 0.f};
+                float line = 1.5f / std::max(layer->getScale(), 0.1f); // same thickness at any zoom
+                overlay->drawPolygon(rect, 4, none, line, white);
             }
 
             // their player icon at the center, 80% visible
@@ -664,13 +684,104 @@ public:
                 layer->addChild(lbl, 10001);
             }
             lbl->setString(pr.name.c_str());
-            lbl->setColor(pr.c1);
-            lbl->setOpacity(204);
             lbl->setScale(0.35f * std::max(1.f, pr.w / 600.f));
             if (pr.w > 1.f && pr.h > 1.f) {
                 lbl->setPosition(ccp(c.x - pr.w / 2 + 6.f, c.y + pr.h / 2 - 6.f));
             } else {
                 lbl->setPosition(ccp(c.x + 12.f, c.y + 24.f));
+            }
+        }
+    }
+
+    // far-away people: icon + distance in blocks at the edge of my screen, pointing at them
+    void updateHud() {
+        auto editor = LevelEditorLayer::get();
+        if (!active || !editor || !editor->m_objectLayer) return;
+        if ((int)editor->m_playbackMode != 0) return;
+        auto scene = CCDirector::get()->getRunningScene();
+        if (!scene) return;
+        auto layer = editor->m_objectLayer;
+
+        if (!hud || hud->getParent() != scene) {
+            hud = CCNode::create();
+            scene->addChild(hud, 9000);
+            hudItems.clear();
+        }
+        for (auto it = hudItems.begin(); it != hudItems.end();) {
+            if (!peers.contains(it->first)) {
+                if (it->second.root) it->second.root->removeFromParent();
+                it = hudItems.erase(it);
+            }
+            else ++it;
+        }
+
+        auto win = CCDirector::get()->getWinSize();
+        float sc = std::max(layer->getScale(), 0.01f);
+        CCPoint myCenter = ccp(
+            (win.width / 2 - layer->getPositionX()) / sc,
+            (win.height / 2 - layer->getPositionY()) / sc
+        );
+
+        // area of the screen where the editor buttons are not
+        const float mL = 50.f, mR = 60.f, mT = 40.f, mB = 95.f;
+        CCPoint rc = ccp((mL + win.width - mR) / 2, (mB + win.height - mT) / 2);
+        float hx = (win.width - mR - mL) / 2;
+        float hy = (win.height - mT - mB) / 2;
+
+        for (auto const& [cid, pr] : peers) {
+            if (!pr.hasView) continue;
+            auto& item = hudItems[cid];
+            auto sp = layer->convertToWorldSpace(pr.view); // where they are on my screen
+
+            bool visible = sp.x > mL && sp.x < win.width - mR && sp.y > mB && sp.y < win.height - mT;
+            if (visible) { // they are on my screen: the normal icon/area is shown instead
+                if (item.root) item.root->setVisible(false);
+                continue;
+            }
+
+            if (!item.root) {
+                item.root = CCNode::create();
+                item.arrow = CCDrawNode::create();
+                item.root->addChild(item.arrow, 0);
+                item.label = CCLabelBMFont::create("0", "bigFont.fnt");
+                item.label->setScale(0.4f);
+                item.label->setPosition(ccp(0.f, -22.f));
+                item.root->addChild(item.label, 2);
+                hud->addChild(item.root);
+            }
+            if (!item.icon || item.iconId != pr.icon) {
+                if (item.icon) item.icon->removeFromParent();
+                item.icon = SimplePlayer::create(pr.icon);
+                item.iconId = pr.icon;
+                item.icon->setCascadeOpacityEnabled(true);
+                item.icon->setScale(0.55f);
+                item.root->addChild(item.icon, 1);
+            }
+            item.icon->setColor(pr.c1);
+            item.icon->setSecondColor(pr.c2);
+            item.icon->setOpacity(204);
+            item.root->setVisible(true);
+
+            // stick to the edge, in their direction
+            CCPoint d = sp - rc;
+            float tx = std::fabs(d.x) > 0.001f ? hx / std::fabs(d.x) : 1e9f;
+            float ty = std::fabs(d.y) > 0.001f ? hy / std::fabs(d.y) : 1e9f;
+            float t = std::min(1.f, std::min(tx, ty));
+            item.root->setPosition(rc + d * t);
+
+            // distance in blocks (1 block = 30 units)
+            float dist = std::hypot(pr.view.x - myCenter.x, pr.view.y - myCenter.y) / 30.f;
+            item.label->setString(fmt::format("{}", (int)dist).c_str());
+
+            // small arrow pointing at them
+            float len = std::hypot(d.x, d.y);
+            if (len > 0.001f) {
+                CCPoint dir = ccp(d.x / len, d.y / len);
+                CCPoint nrm = ccp(-dir.y, dir.x);
+                CCPoint base = dir * 17.f;
+                CCPoint tri[3] = {base + dir * 8.f, base + nrm * 5.f, base - nrm * 5.f};
+                item.arrow->clear();
+                item.arrow->drawPolygon(tri, 3, ccc4f(1.f, 1.f, 1.f, 0.9f), 0.f, ccc4f(0.f, 0.f, 0.f, 0.f));
             }
         }
     }
@@ -759,6 +870,16 @@ public:
     // objects. An edit is sent once it stops changing for one tick, so dragging
     // doesn't flood the server.
     void checkEdits() {
+        if (auto ed = LevelEditorLayer::get()) {
+            if ((int)ed->m_playbackMode != 0) { // preview running: colors/objects move by themselves
+                baselineSettings = true;
+                return;
+            }
+            if (baselineSettings) {
+                lastSettings = settingsSnapshot(ed);
+                baselineSettings = false;
+            }
+        }
         this->checkSettings();
         auto editor = LevelEditorLayer::get();
         if (!active || !editor || !editor->m_editorUI || !editor->m_objects) return;
@@ -952,12 +1073,15 @@ public:
 // When you leave the editor, the scene (and this node) disappears.
 class CollabPoller : public CCNode {
 public:
+    int mySession = 0;
+
     static CollabPoller* create() {
         auto ret = new CollabPoller();
         if (ret->init()) {
             ret->autorelease();
             ret->schedule(schedule_selector(CollabPoller::tick), 0.4f);
             ret->schedule(schedule_selector(CollabPoller::editTick), 0.3f);
+            ret->schedule(schedule_selector(CollabPoller::hudTick), 0.05f);
             return ret;
         }
         delete ret;
@@ -972,9 +1096,15 @@ public:
         CollabClient::get().checkEdits();
     }
 
-    void onExit() override {
-        CCNode::onExit();
-        CollabClient::get().stop(); // leaving the editor ends the session
+    void hudTick(float) {
+        CollabClient::get().updateHud();
+    }
+
+    // Going to a playtest only pauses this node, the session continues afterwards.
+    // The session ends only when the editor scene is really gone.
+    ~CollabPoller() override {
+        auto& c = CollabClient::get();
+        if (c.session == mySession) c.stop();
     }
 };
 
@@ -985,6 +1115,7 @@ void CollabClient::start(std::string const& code) {
         old->removeFromParent(); // calls stop()
     }
 
+    ++session;
     room = code;
     lastSeq = 0;
     busy = false;
@@ -1006,6 +1137,7 @@ void CollabClient::start(std::string const& code) {
     clientId = fmt::format("{:08x}", rd());
 
     auto poller = CollabPoller::create();
+    poller->mySession = session;
     poller->setID("collab-poller"_spr);
     scene->addChild(poller);
 
