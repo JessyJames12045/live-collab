@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <deque>
 #include <unordered_set>
+#include <cmath>
 #include <algorithm>
 
 using namespace geode::prelude;
@@ -56,6 +57,30 @@ static std::string headerValue(std::string const& header, std::string const& key
         }
     }
     return "";
+}
+
+// the object string without its x/y position (keys 2 and 3)
+static std::string stripPos(std::string const& str) {
+    std::vector<std::string> parts;
+    std::string cur;
+    for (char c : str) {
+        if (c == ',') { parts.push_back(cur); cur.clear(); }
+        else cur += c;
+    }
+    parts.push_back(cur);
+    std::string out;
+    for (size_t i = 0; i + 1 < parts.size(); i += 2) {
+        if (parts[i] != "2" && parts[i] != "3") out += parts[i] + "," + parts[i + 1] + ",";
+    }
+    return out;
+}
+
+static ccColor4F peerColor(std::string const& id) {
+    static const ccColor4F palette[] = {
+        {1.f, 0.35f, 0.35f, 1.f}, {0.3f, 0.8f, 1.f, 1.f}, {0.4f, 1.f, 0.4f, 1.f},
+        {1.f, 0.85f, 0.2f, 1.f}, {0.85f, 0.45f, 1.f, 1.f}, {1.f, 0.6f, 0.2f, 1.f}
+    };
+    return palette[std::hash<std::string>{}(id) % 6];
 }
 
 static int channelCount(std::string const& colors) {
@@ -115,6 +140,20 @@ public:
     std::unordered_map<std::string, std::string> lastSent;
     std::unordered_map<std::string, std::string> pending;
 
+    // other people in the room (their view position and selection)
+    struct Peer {
+        std::string name;
+        std::vector<std::string> sel;
+        bool hasView = false;
+        CCPoint view = {0.f, 0.f};
+    };
+    std::unordered_map<std::string, Peer> peers;
+    Ref<CCDrawNode> overlay;
+    std::unordered_map<std::string, Ref<CCLabelBMFont>> labels;
+    bool presenceBusy = false;
+    int presenceTick = 0;
+    std::string lastPresenceKey;
+
     void track(GameObject* obj, std::string const& id) {
         byId[id] = obj;
         byObj[obj] = id;
@@ -144,6 +183,15 @@ public:
         pending.clear();
         outbox.clear();
         sending = false;
+        peers.clear();
+        presenceBusy = false;
+        lastPresenceKey.clear();
+        if (overlay) overlay->removeFromParent();
+        overlay = nullptr;
+        for (auto& [k, l] : labels) {
+            if (l) l->removeFromParent();
+        }
+        labels.clear();
     }
 
     void poll() {
@@ -173,6 +221,28 @@ public:
                 }
             }
             lastSeq = value["seq"].asInt().unwrapOr(lastSeq);
+
+            // who else is here, where they look and what they select
+            auto pres = value["presence"];
+            std::unordered_map<std::string, Peer> np;
+            if (pres.isArray()) {
+                for (size_t i = 0; i < pres.size(); i++) {
+                    auto cid = pres[i]["client"].asString().unwrapOr("");
+                    auto m = pres[i]["msg"];
+                    if (cid.empty()) continue;
+                    Peer pr;
+                    pr.name = m["name"].asString().unwrapOr("Friend");
+                    pr.hasView = true;
+                    pr.view = CCPoint(
+                        (float)m["x"].asDouble().unwrapOr(0.0),
+                        (float)m["y"].asDouble().unwrapOr(0.0)
+                    );
+                    pr.sel = splitIds(m["sel"].asString().unwrapOr(""));
+                    np[cid] = std::move(pr);
+                }
+            }
+            peers = std::move(np);
+            this->redrawPeers();
         });
     }
 
@@ -383,6 +453,112 @@ public:
         this->sendSettings(editor);
     }
 
+    // tell the others where I am looking and what I have selected
+    void checkPresence() {
+        auto editor = LevelEditorLayer::get();
+        if (!active || !editor || !editor->m_objectLayer || !editor->m_editorUI) return;
+        auto layer = editor->m_objectLayer;
+        auto ui = editor->m_editorUI;
+        auto win = CCDirector::get()->getWinSize();
+        float sc = layer->getScale();
+        if (sc < 0.01f) sc = 1.f;
+        float x = (win.width / 2 - layer->getPositionX()) / sc;
+        float y = (win.height / 2 - layer->getPositionY()) / sc;
+
+        std::vector<std::string> sel;
+        auto addSel = [&](GameObject* obj) {
+            if (!obj || sel.size() >= 200) return;
+            auto it = byObj.find(obj);
+            if (it != byObj.end()) sel.push_back(it->second);
+        };
+        if (ui->m_selectedObjects) {
+            for (auto obj : CCArrayExt<GameObject*>(ui->m_selectedObjects)) addSel(obj);
+        }
+        addSel(ui->m_selectedObject);
+
+        auto key = fmt::format("{}|{}|{}", joinIds(sel), (int)(x / 3), (int)(y / 3));
+        ++presenceTick;
+        if (key == lastPresenceKey && presenceTick % 10 != 0) return; // heartbeat every ~3s
+        if (presenceBusy) return;
+        lastPresenceKey = key;
+        presenceBusy = true;
+
+        matjson::Value msg;
+        msg["type"] = "presence";
+        msg["name"] = Mod::get()->getSettingValue<std::string>("username");
+        msg["x"] = (double)x;
+        msg["y"] = (double)y;
+        msg["sel"] = joinIds(sel);
+        matjson::Value body;
+        body["room"] = room;
+        body["client"] = clientId;
+        body["msg"] = msg;
+        async::spawn(
+            web::WebRequest().bodyJSON(body).post(this->baseUrl() + "/send"),
+            [this](web::WebResponse) { presenceBusy = false; }
+        );
+    }
+
+    // draw other people's selections and view position inside the editor
+    void redrawPeers() {
+        auto editor = LevelEditorLayer::get();
+        if (!active || !editor || !editor->m_objectLayer) return;
+        auto layer = editor->m_objectLayer;
+        if (!overlay || overlay->getParent() != layer) {
+            overlay = CCDrawNode::create();
+            layer->addChild(overlay, 9999);
+            labels.clear();
+        }
+        overlay->clear();
+
+        for (auto it = labels.begin(); it != labels.end();) {
+            if (!peers.contains(it->first)) {
+                if (it->second) it->second->removeFromParent();
+                it = labels.erase(it);
+            }
+            else ++it;
+        }
+        if (peers.empty()) return;
+
+        // objects that really exist right now (protects against stale pointers)
+        std::unordered_set<GameObject*> live;
+        if (editor->m_objects) {
+            for (auto obj : CCArrayExt<GameObject*>(editor->m_objects)) live.insert(obj);
+        }
+
+        for (auto const& [cid, pr] : peers) {
+            auto col = peerColor(cid);
+            ccColor4F fill = {col.r, col.g, col.b, 0.18f};
+
+            for (auto const& oid : pr.sel) {
+                auto it = byId.find(oid);
+                if (it == byId.end() || !live.contains(it->second)) continue;
+                auto r = it->second->boundingBox();
+                CCPoint pts[4] = {
+                    ccp(r.getMinX() - 2, r.getMinY() - 2), ccp(r.getMaxX() + 2, r.getMinY() - 2),
+                    ccp(r.getMaxX() + 2, r.getMaxY() + 2), ccp(r.getMinX() - 2, r.getMaxY() + 2)
+                };
+                overlay->drawPolygon(pts, 4, fill, 1.5f, col);
+            }
+
+            if (pr.hasView) {
+                CCPoint c = pr.view;
+                CCPoint d[4] = {ccp(c.x, c.y + 9), ccp(c.x + 9, c.y), ccp(c.x, c.y - 9), ccp(c.x - 9, c.y)};
+                overlay->drawPolygon(d, 4, col, 1.f, col);
+
+                auto& lbl = labels[cid];
+                if (!lbl) {
+                    lbl = CCLabelBMFont::create(pr.name.c_str(), "bigFont.fnt");
+                    lbl->setScale(0.35f);
+                    layer->addChild(lbl, 10000);
+                }
+                lbl->setString(pr.name.c_str());
+                lbl->setColor({(GLubyte)(col.r * 255), (GLubyte)(col.g * 255), (GLubyte)(col.b * 255)});
+                lbl->setPosition(ccp(c.x, c.y + 20));
+            }
+        }
+    }
+
     // After undo/redo: compare the whole editor with what we know and send the differences
     void reconcile() {
         auto editor = LevelEditorLayer::get();
@@ -448,6 +624,9 @@ public:
         if (!active || !editor || !editor->m_editorUI || !editor->m_objects) return;
         auto ui = editor->m_editorUI;
 
+        this->checkPresence();
+        this->redrawPeers();
+
         std::vector<GameObject*> check;
         if (ui->m_selectedObjects) {
             for (auto obj : CCArrayExt<GameObject*>(ui->m_selectedObjects)) {
@@ -463,6 +642,10 @@ public:
             }
         }
 
+        std::vector<std::string> mvIds;
+        std::string mvPos;
+        bool mvOk = outbox.size() < 4; // don't pile up moves while the network is slow
+
         for (auto obj : check) {
             auto it = byObj.find(obj);
             if (it == byObj.end()) continue;
@@ -470,6 +653,16 @@ public:
             auto cur = withSemicolon(obj->getSaveString(editor));
             auto& last = lastSent[id];
             if (cur == last) {
+                pending.erase(id);
+                continue;
+            }
+            // only the position changed (dragging): send it live
+            if (stripPos(cur) == stripPos(last)) {
+                if (!mvOk) continue;
+                auto pos = obj->getPosition();
+                mvIds.push_back(id);
+                mvPos += fmt::format("{:.3f},{:.3f};", pos.x, pos.y);
+                last = cur;
                 pending.erase(id);
                 continue;
             }
@@ -481,6 +674,14 @@ public:
             } else {
                 pending[id] = cur;
             }
+        }
+
+        if (!mvIds.empty()) {
+            matjson::Value m;
+            m["type"] = "mv";
+            m["ids"] = joinIds(mvIds);
+            m["pos"] = mvPos;
+            this->sendMsg(m);
         }
     }
 
@@ -519,6 +720,35 @@ public:
                     }
                     i++;
                 }
+            }
+        }
+        else if (type == "mv" && editor && editor->m_editorUI) {
+            auto ids = splitIds(msg["ids"].asString().unwrapOr(""));
+            auto posStr = msg["pos"].asString().unwrapOr("");
+            std::vector<CCPoint> targets;
+            size_t pos = 0;
+            while (pos < posStr.size()) {
+                auto semi = posStr.find(';', pos);
+                if (semi == std::string::npos) break;
+                auto part = posStr.substr(pos, semi - pos);
+                pos = semi + 1;
+                auto comma = part.find(',');
+                if (comma == std::string::npos) continue;
+                targets.push_back(CCPoint(std::strtof(part.c_str(), nullptr),
+                                          std::strtof(part.c_str() + comma + 1, nullptr)));
+            }
+            for (size_t i = 0; i < ids.size() && i < targets.size(); i++) {
+                auto it = byId.find(ids[i]);
+                if (it == byId.end()) continue;
+                auto obj = it->second;
+                if (!editor->m_objects || !editor->m_objects->containsObject(obj)) continue;
+                auto delta = targets[i] - obj->getPosition();
+                if (std::fabs(delta.x) < 0.01f && std::fabs(delta.y) < 0.01f) continue;
+                applying = true;
+                editor->m_editorUI->moveObject(obj, delta);
+                applying = false;
+                lastSent[ids[i]] = withSemicolon(obj->getSaveString(editor));
+                pending.erase(ids[i]);
             }
         }
         else if (type == "upd" && editor) {
