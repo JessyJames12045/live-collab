@@ -58,6 +58,17 @@ public:
     // shared object id <-> local object
     std::unordered_map<std::string, GameObject*> byId;
     std::unordered_map<GameObject*, std::string> byObj;
+    // last save string we know both sides have, and edits waiting to settle
+    std::unordered_map<std::string, std::string> lastSent;
+    std::unordered_map<std::string, std::string> pending;
+
+    void track(GameObject* obj, std::string const& id) {
+        byId[id] = obj;
+        byObj[obj] = id;
+        if (auto ed = LevelEditorLayer::get()) {
+            lastSent[id] = withSemicolon(obj->getSaveString(ed));
+        }
+    }
 
     std::string baseUrl() {
         auto url = Mod::get()->getSettingValue<std::string>("server-url");
@@ -76,6 +87,8 @@ public:
         busy = false;
         byId.clear();
         byObj.clear();
+        lastSent.clear();
+        pending.clear();
     }
 
     void poll() {
@@ -155,8 +168,7 @@ public:
         for (auto obj : CCArrayExt<GameObject*>(editor->m_objects)) {
             if (!obj || byObj.contains(obj)) continue;
             auto id = this->newId();
-            byId[id] = obj;
-            byObj[obj] = id;
+            this->track(obj, id);
             ids.push_back(id);
             data += withSemicolon(obj->getSaveString(editor));
             total++;
@@ -166,6 +178,58 @@ public:
         Notification::create(
             fmt::format("Sent {} objects", total), NotificationIcon::Success
         )->show();
+    }
+
+    void sendUpd(std::string const& id, std::string const& data) {
+        matjson::Value m;
+        m["type"] = "upd";
+        m["ids"] = id;
+        m["data"] = data;
+        this->sendMsg(m);
+    }
+
+    // Detect edits (move/rotate/scale/color/group/trigger settings) on selected
+    // objects. An edit is sent once it stops changing for one tick, so dragging
+    // doesn't flood the server.
+    void checkEdits() {
+        auto editor = LevelEditorLayer::get();
+        if (!active || !editor || !editor->m_editorUI || !editor->m_objects) return;
+        auto ui = editor->m_editorUI;
+
+        std::vector<GameObject*> check;
+        if (ui->m_selectedObjects) {
+            for (auto obj : CCArrayExt<GameObject*>(ui->m_selectedObjects)) {
+                if (obj) check.push_back(obj);
+            }
+        }
+        if (ui->m_selectedObject) check.push_back(ui->m_selectedObject);
+        // also finish edits whose object was deselected before they settled
+        for (auto const& [id, _] : pending) {
+            auto it = byId.find(id);
+            if (it != byId.end() && editor->m_objects->containsObject(it->second)) {
+                check.push_back(it->second);
+            }
+        }
+
+        for (auto obj : check) {
+            auto it = byObj.find(obj);
+            if (it == byObj.end()) continue;
+            auto id = it->second;
+            auto cur = withSemicolon(obj->getSaveString(editor));
+            auto& last = lastSent[id];
+            if (cur == last) {
+                pending.erase(id);
+                continue;
+            }
+            auto p = pending.find(id);
+            if (p != pending.end() && p->second == cur) {
+                this->sendUpd(id, cur);
+                last = cur;
+                pending.erase(id);
+            } else {
+                pending[id] = cur;
+            }
+        }
     }
 
     void onMessage(matjson::Value const& msg) {
@@ -189,10 +253,36 @@ public:
                 size_t i = 0;
                 for (auto obj : CCArrayExt<GameObject*>(created)) {
                     if (i < ids.size() && obj) {
-                        byId[ids[i]] = obj;
-                        byObj[obj] = ids[i];
+                        this->track(obj, ids[i]);
                     }
                     i++;
+                }
+            }
+        }
+        else if (type == "upd" && editor) {
+            auto id = msg["ids"].asString().unwrapOr("");
+            auto data = msg["data"].asString().unwrapOr("");
+            if (id.empty() || data.empty()) return;
+
+            applying = true;
+            // replace the old version of the object with the edited one
+            auto it = byId.find(id);
+            if (it != byId.end()) {
+                auto old = it->second;
+                byId.erase(it);
+                byObj.erase(old);
+                if (editor->m_objects && editor->m_objects->containsObject(old)) {
+                    if (editor->m_editorUI) editor->m_editorUI->deselectObject(old);
+                    editor->removeObject(old, true);
+                }
+            }
+            auto created = editor->createObjectsFromString(data, true, true);
+            applying = false;
+            pending.erase(id);
+
+            if (created) {
+                for (auto obj : CCArrayExt<GameObject*>(created)) {
+                    if (obj) { this->track(obj, id); break; }
                 }
             }
         }
@@ -203,6 +293,8 @@ public:
                 auto obj = it->second;
                 byId.erase(it);
                 byObj.erase(obj);
+                lastSent.erase(id);
+                pending.erase(id);
                 // only touch the object if it still exists in the editor
                 if (!editor->m_objects || !editor->m_objects->containsObject(obj)) continue;
                 if (editor->m_editorUI) editor->m_editorUI->deselectObject(obj);
@@ -223,6 +315,7 @@ public:
         if (ret->init()) {
             ret->autorelease();
             ret->schedule(schedule_selector(CollabPoller::tick), 0.4f);
+            ret->schedule(schedule_selector(CollabPoller::editTick), 0.3f);
             return ret;
         }
         delete ret;
@@ -231,6 +324,10 @@ public:
 
     void tick(float) {
         CollabClient::get().poll();
+    }
+
+    void editTick(float) {
+        CollabClient::get().checkEdits();
     }
 
     void onExit() override {
@@ -254,6 +351,8 @@ void CollabClient::start(std::string const& code) {
     counter = 0;
     byId.clear();
     byObj.clear();
+    lastSent.clear();
+    pending.clear();
     active = true;
 
     std::random_device rd;
@@ -278,8 +377,7 @@ class $modify(CollabEditor, LevelEditorLayer) {
         auto& c = CollabClient::get();
         if (obj && c.active && !c.applying && !c.byObj.contains(obj)) {
             auto id = c.newId();
-            c.byId[id] = obj;
-            c.byObj[obj] = id;
+            c.track(obj, id);
             c.sendAdd({id}, withSemicolon(obj->getSaveString(this)));
         }
         return obj;
@@ -295,8 +393,7 @@ class $modify(CollabEditor, LevelEditorLayer) {
             for (auto obj : CCArrayExt<GameObject*>(arr)) {
                 if (!obj || c.byObj.contains(obj)) continue;
                 auto id = c.newId();
-                c.byId[id] = obj;
-                c.byObj[obj] = id;
+                c.track(obj, id);
                 ids.push_back(id);
                 data += withSemicolon(obj->getSaveString(this));
             }
@@ -313,6 +410,8 @@ class $modify(CollabEditor, LevelEditorLayer) {
                 auto id = it->second;
                 c.byObj.erase(it);
                 c.byId.erase(id);
+                c.lastSent.erase(id);
+                c.pending.erase(id);
                 if (!c.applying) c.sendDel(id);
             }
         }
