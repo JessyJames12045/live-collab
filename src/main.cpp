@@ -83,6 +83,31 @@ static ccColor4F peerColor(std::string const& id) {
     return palette[std::hash<std::string>{}(id) % 6];
 }
 
+static std::string myName() {
+    std::string n;
+    if (auto am = GJAccountManager::get()) n = am->m_username;
+    if (n.empty()) n = GameManager::get()->m_playerName;
+    if (n.empty()) n = "Player";
+    return n;
+}
+
+static std::unordered_map<std::string, std::string> parseHeader(std::string const& header) {
+    std::vector<std::string> parts;
+    std::string cur;
+    for (char c : header) {
+        if (c == ',') { parts.push_back(cur); cur.clear(); }
+        else cur += c;
+    }
+    parts.push_back(cur);
+    std::unordered_map<std::string, std::string> out;
+    for (size_t i = 0; i + 1 < parts.size(); i += 2) {
+        auto v = parts[i + 1];
+        while (!v.empty() && (v.back() == ';' || v.back() == '\n')) v.pop_back();
+        out[parts[i]] = v;
+    }
+    return out;
+}
+
 static int channelCount(std::string const& colors) {
     if (colors.empty()) return 0;
     return 1 + (int)std::count(colors.begin(), colors.end(), '|');
@@ -146,10 +171,16 @@ public:
         std::vector<std::string> sel;
         bool hasView = false;
         CCPoint view = {0.f, 0.f};
+        float w = 0.f, h = 0.f; // size of their screen in level units
+        int icon = 1;
+        ccColor3B c1 = {255, 255, 255};
+        ccColor3B c2 = {255, 255, 255};
     };
     std::unordered_map<std::string, Peer> peers;
     Ref<CCDrawNode> overlay;
     std::unordered_map<std::string, Ref<CCLabelBMFont>> labels;
+    std::unordered_map<std::string, Ref<SimplePlayer>> icons;
+    std::unordered_map<std::string, int> iconIds;
     bool presenceBusy = false;
     int presenceTick = 0;
     std::string lastPresenceKey;
@@ -192,6 +223,11 @@ public:
             if (l) l->removeFromParent();
         }
         labels.clear();
+        for (auto& [k, ic] : icons) {
+            if (ic) ic->removeFromParent();
+        }
+        icons.clear();
+        iconIds.clear();
     }
 
     void poll() {
@@ -237,6 +273,17 @@ public:
                         (float)m["x"].asDouble().unwrapOr(0.0),
                         (float)m["y"].asDouble().unwrapOr(0.0)
                     );
+                    pr.w = (float)m["w"].asDouble().unwrapOr(0.0);
+                    pr.h = (float)m["h"].asDouble().unwrapOr(0.0);
+                    pr.icon = (int)m["icon"].asInt().unwrapOr(1);
+                    pr.c1 = ccColor3B{
+                        (GLubyte)m["r1"].asInt().unwrapOr(255), (GLubyte)m["g1"].asInt().unwrapOr(255),
+                        (GLubyte)m["b1"].asInt().unwrapOr(255)
+                    };
+                    pr.c2 = ccColor3B{
+                        (GLubyte)m["r2"].asInt().unwrapOr(255), (GLubyte)m["g2"].asInt().unwrapOr(255),
+                        (GLubyte)m["b2"].asInt().unwrapOr(255)
+                    };
                     pr.sel = splitIds(m["sel"].asString().unwrapOr(""));
                     np[cid] = std::move(pr);
                 }
@@ -390,32 +437,46 @@ public:
         int colorChannels = 0;
         auto header = msg["header"].asString().unwrapOr("");
         if (!header.empty()) {
-            if (auto ns = LevelSettingsObject::objectFromString(header)) {
-                auto st = editor->m_levelSettings;
-                st->m_startMode = ns->m_startMode;
-                st->m_startSpeed = ns->m_startSpeed;
-                st->m_startMini = ns->m_startMini;
-                st->m_startDual = ns->m_startDual;
-                st->m_mirrorMode = ns->m_mirrorMode;
-                st->m_rotateGameplay = ns->m_rotateGameplay;
-                st->m_twoPlayerMode = ns->m_twoPlayerMode;
-                st->m_platformerMode = ns->m_platformerMode;
-                st->m_songOffset = ns->m_songOffset;
-                st->m_fadeIn = ns->m_fadeIn;
-                st->m_fadeOut = ns->m_fadeOut;
-                st->m_backgroundIndex = ns->m_backgroundIndex;
-                st->m_groundIndex = ns->m_groundIndex;
-                st->m_middleGroundIndex = ns->m_middleGroundIndex;
-                st->m_fontIndex = ns->m_fontIndex;
-                st->m_reverseGameplay = ns->m_reverseGameplay;
-                st->m_spawnGroup = ns->m_spawnGroup;
-                st->m_noTimePenalty = ns->m_noTimePenalty;
-                st->m_isFlipped = ns->m_isFlipped;
-                st->m_resetCamera = ns->m_resetCamera;
-                st->m_groundLineIndex = ns->m_groundLineIndex;
-                st->m_dontReset = ns->m_dontReset;
-                st->m_startsWithStartPos = ns->m_startsWithStartPos;
-            }
+            // set only the values that are really in the header
+            auto kv = parseHeader(header);
+            auto st = editor->m_levelSettings;
+            auto setBool = [&](char const* key, bool& field) {
+                auto it = kv.find(key);
+                if (it != kv.end() && !it->second.empty()) field = it->second != "0";
+            };
+            auto setInt = [&](char const* key, int& field) {
+                auto it = kv.find(key);
+                if (it != kv.end() && !it->second.empty()) field = std::atoi(it->second.c_str());
+            };
+            auto setFloat = [&](char const* key, float& field) {
+                auto it = kv.find(key);
+                if (it != kv.end() && !it->second.empty()) field = std::strtof(it->second.c_str(), nullptr);
+            };
+            int speed = (int)st->m_startSpeed;
+            setInt("kA4", speed);
+            st->m_startSpeed = (Speed)speed;
+            setInt("kA2", st->m_startMode);
+            setBool("kA3", st->m_startMini);
+            setBool("kA8", st->m_startDual);
+            setBool("kA63", st->m_mirrorMode);
+            setBool("kA29", st->m_rotateGameplay);
+            setBool("kA10", st->m_twoPlayerMode);
+            setBool("kA22", st->m_platformerMode);
+            setFloat("kA13", st->m_songOffset);
+            setBool("kA15", st->m_fadeIn);
+            setBool("kA16", st->m_fadeOut);
+            setBool("kA46", st->m_dontReset);
+            setInt("kA6", st->m_backgroundIndex);
+            setInt("kA7", st->m_groundIndex);
+            setInt("kA18", st->m_fontIndex);
+            setInt("kA25", st->m_middleGroundIndex);
+            setBool("kA9", st->m_startsWithStartPos);
+            setBool("kA11", st->m_isFlipped);
+            setBool("kA20", st->m_reverseGameplay);
+            setInt("kA17", st->m_groundLineIndex);
+            setBool("kA43", st->m_noTimePenalty);
+            setBool("kA35", st->m_resetCamera);
+            setInt("kA36", st->m_spawnGroup);
             // color channels
             auto colors = headerValue(header, "kS38");
             colorChannels = channelCount(colors);
@@ -464,6 +525,8 @@ public:
         if (sc < 0.01f) sc = 1.f;
         float x = (win.width / 2 - layer->getPositionX()) / sc;
         float y = (win.height / 2 - layer->getPositionY()) / sc;
+        float vw = win.width / sc;
+        float vh = win.height / sc;
 
         std::vector<std::string> sel;
         auto addSel = [&](GameObject* obj) {
@@ -476,7 +539,7 @@ public:
         }
         addSel(ui->m_selectedObject);
 
-        auto key = fmt::format("{}|{}|{}", joinIds(sel), (int)(x / 3), (int)(y / 3));
+        auto key = fmt::format("{}|{}|{}|{}", joinIds(sel), (int)(x / 3), (int)(y / 3), (int)(vw / 6));
         ++presenceTick;
         if (key == lastPresenceKey && presenceTick % 10 != 0) return; // heartbeat every ~3s
         if (presenceBusy) return;
@@ -485,9 +548,17 @@ public:
 
         matjson::Value msg;
         msg["type"] = "presence";
-        msg["name"] = Mod::get()->getSettingValue<std::string>("username");
+        auto gm = GameManager::get();
+        auto c1 = gm->colorForIdx(gm->getPlayerColor());
+        auto c2 = gm->colorForIdx(gm->getPlayerColor2());
+        msg["name"] = myName();
+        msg["icon"] = (int)gm->getPlayerFrame();
+        msg["r1"] = (int)c1.r; msg["g1"] = (int)c1.g; msg["b1"] = (int)c1.b;
+        msg["r2"] = (int)c2.r; msg["g2"] = (int)c2.g; msg["b2"] = (int)c2.b;
         msg["x"] = (double)x;
         msg["y"] = (double)y;
+        msg["w"] = (double)vw;
+        msg["h"] = (double)vh;
         msg["sel"] = joinIds(sel);
         matjson::Value body;
         body["room"] = room;
@@ -499,7 +570,7 @@ public:
         );
     }
 
-    // draw other people's selections and view position inside the editor
+    // draw other people's selections, their screen area and their icon inside the editor
     void redrawPeers() {
         auto editor = LevelEditorLayer::get();
         if (!active || !editor || !editor->m_objectLayer) return;
@@ -508,6 +579,8 @@ public:
             overlay = CCDrawNode::create();
             layer->addChild(overlay, 9999);
             labels.clear();
+            icons.clear();
+            iconIds.clear();
         }
         overlay->clear();
 
@@ -518,16 +591,29 @@ public:
             }
             else ++it;
         }
+        for (auto it = icons.begin(); it != icons.end();) {
+            if (!peers.contains(it->first)) {
+                if (it->second) it->second->removeFromParent();
+                iconIds.erase(it->first);
+                it = icons.erase(it);
+            }
+            else ++it;
+        }
         if (peers.empty()) return;
 
         // objects that really exist right now (protects against stale pointers)
         std::unordered_set<GameObject*> live;
-        if (editor->m_objects) {
+        bool needLive = false;
+        for (auto const& [cid, pr] : peers) {
+            if (!pr.sel.empty()) needLive = true;
+        }
+        if (needLive && editor->m_objects) {
             for (auto obj : CCArrayExt<GameObject*>(editor->m_objects)) live.insert(obj);
         }
 
         for (auto const& [cid, pr] : peers) {
-            auto col = peerColor(cid);
+            // each person is drawn in their own player color
+            ccColor4F col = {pr.c1.r / 255.f, pr.c1.g / 255.f, pr.c1.b / 255.f, 1.f};
             ccColor4F fill = {col.r, col.g, col.b, 0.18f};
 
             for (auto const& oid : pr.sel) {
@@ -541,20 +627,50 @@ public:
                 overlay->drawPolygon(pts, 4, fill, 1.5f, col);
             }
 
-            if (pr.hasView) {
-                CCPoint c = pr.view;
-                CCPoint d[4] = {ccp(c.x, c.y + 9), ccp(c.x + 9, c.y), ccp(c.x, c.y - 9), ccp(c.x - 9, c.y)};
-                overlay->drawPolygon(d, 4, col, 1.f, col);
+            if (!pr.hasView) continue;
+            CCPoint c = pr.view;
 
-                auto& lbl = labels[cid];
-                if (!lbl) {
-                    lbl = CCLabelBMFont::create(pr.name.c_str(), "bigFont.fnt");
-                    lbl->setScale(0.35f);
-                    layer->addChild(lbl, 10000);
-                }
-                lbl->setString(pr.name.c_str());
-                lbl->setColor({(GLubyte)(col.r * 255), (GLubyte)(col.g * 255), (GLubyte)(col.b * 255)});
-                lbl->setPosition(ccp(c.x, c.y + 20));
+            // their screen area (shrinks/grows when they zoom)
+            if (pr.w > 1.f && pr.h > 1.f) {
+                float hw = pr.w / 2, hh = pr.h / 2;
+                CCPoint rect[4] = {
+                    ccp(c.x - hw, c.y - hh), ccp(c.x + hw, c.y - hh),
+                    ccp(c.x + hw, c.y + hh), ccp(c.x - hw, c.y + hh)
+                };
+                ccColor4F edge = {col.r, col.g, col.b, 0.55f};
+                ccColor4F tint = {col.r, col.g, col.b, 0.05f};
+                overlay->drawPolygon(rect, 4, tint, 2.f, edge);
+            }
+
+            // their player icon at the center, 80% visible
+            auto& ic = icons[cid];
+            if (!ic || iconIds[cid] != pr.icon) {
+                if (ic) ic->removeFromParent();
+                ic = SimplePlayer::create(pr.icon);
+                iconIds[cid] = pr.icon;
+                ic->setCascadeOpacityEnabled(true);
+                layer->addChild(ic, 10000);
+            }
+            ic->setColor(pr.c1);
+            ic->setSecondColor(pr.c2);
+            ic->setOpacity(204);
+            ic->setPosition(c);
+
+            // their name, top-left of their screen area
+            auto& lbl = labels[cid];
+            if (!lbl) {
+                lbl = CCLabelBMFont::create(pr.name.c_str(), "bigFont.fnt");
+                lbl->setAnchorPoint(ccp(0.f, 1.f));
+                layer->addChild(lbl, 10001);
+            }
+            lbl->setString(pr.name.c_str());
+            lbl->setColor(pr.c1);
+            lbl->setOpacity(204);
+            lbl->setScale(0.35f * std::max(1.f, pr.w / 600.f));
+            if (pr.w > 1.f && pr.h > 1.f) {
+                lbl->setPosition(ccp(c.x - pr.w / 2 + 6.f, c.y + pr.h / 2 - 6.f));
+            } else {
+                lbl->setPosition(ccp(c.x + 12.f, c.y + 24.f));
             }
         }
     }
@@ -565,6 +681,8 @@ public:
         if (!active || !editor || !editor->m_objects) return;
 
         std::unordered_set<GameObject*> present;
+        std::vector<std::string> updIds;
+        std::string updData;
         std::vector<std::string> ids;
         std::string data;
         auto flush = [&] {
@@ -587,12 +705,14 @@ public:
                 if (ids.size() >= 150) flush();
             }
             else if (lastSent[it->second] != str) {
-                this->sendUpd(it->second, str);
+                updIds.push_back(it->second);
+                updData += str;
                 lastSent[it->second] = str;
                 pending.erase(it->second);
             }
         }
         flush();
+        if (!updIds.empty()) this->sendUpdBatch(updIds, updData);
 
         for (auto it = byObj.begin(); it != byObj.end();) {
             if (!present.contains(it->first)) {
@@ -613,6 +733,26 @@ public:
         m["ids"] = id;
         m["data"] = data;
         this->sendMsg(m);
+    }
+
+    // many edited objects in as few messages as possible (data = one string per id, in order)
+    void sendUpdBatch(std::vector<std::string> const& ids, std::string const& data) {
+        std::vector<std::string> chunkIds;
+        std::string chunkData;
+        size_t pos = 0;
+        for (size_t i = 0; i < ids.size(); i++) {
+            auto semi = data.find(';', pos);
+            if (semi == std::string::npos) break;
+            chunkData += data.substr(pos, semi - pos + 1);
+            pos = semi + 1;
+            chunkIds.push_back(ids[i]);
+            if (chunkIds.size() >= 200) {
+                this->sendUpd(joinIds(chunkIds), chunkData);
+                chunkIds.clear();
+                chunkData.clear();
+            }
+        }
+        if (!chunkIds.empty()) this->sendUpd(joinIds(chunkIds), chunkData);
     }
 
     // Detect edits (move/rotate/scale/color/group/trigger settings) on selected
@@ -644,6 +784,8 @@ public:
 
         std::vector<std::string> mvIds;
         std::string mvPos;
+        std::vector<std::string> updIds;
+        std::string updData;
         bool mvOk = outbox.size() < 4; // don't pile up moves while the network is slow
 
         for (auto obj : check) {
@@ -668,13 +810,16 @@ public:
             }
             auto p = pending.find(id);
             if (p != pending.end() && p->second == cur) {
-                this->sendUpd(id, cur);
+                updIds.push_back(id);
+                updData += cur;
                 last = cur;
                 pending.erase(id);
             } else {
                 pending[id] = cur;
             }
         }
+
+        if (!updIds.empty()) this->sendUpdBatch(updIds, updData);
 
         if (!mvIds.empty()) {
             matjson::Value m;
@@ -752,14 +897,15 @@ public:
             }
         }
         else if (type == "upd" && editor) {
-            auto id = msg["ids"].asString().unwrapOr("");
+            auto ids = splitIds(msg["ids"].asString().unwrapOr(""));
             auto data = msg["data"].asString().unwrapOr("");
-            if (id.empty() || data.empty()) return;
+            if (ids.empty() || data.empty()) return;
 
             applying = true;
-            // replace the old version of the object with the edited one
-            auto it = byId.find(id);
-            if (it != byId.end()) {
+            // replace the old versions of the objects with the edited ones, all at once
+            for (auto const& id : ids) {
+                auto it = byId.find(id);
+                if (it == byId.end()) continue;
                 auto old = it->second;
                 byId.erase(it);
                 byObj.erase(old);
@@ -770,11 +916,15 @@ public:
             }
             auto created = editor->createObjectsFromString(data, true, true);
             applying = false;
-            pending.erase(id);
 
             if (created) {
+                size_t i = 0;
                 for (auto obj : CCArrayExt<GameObject*>(created)) {
-                    if (obj) { this->track(obj, id); break; }
+                    if (i < ids.size() && obj) {
+                        this->track(obj, ids[i]);
+                        pending.erase(ids[i]);
+                    }
+                    i++;
                 }
             }
         }
