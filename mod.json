@@ -1,16 +1,20 @@
 {
-  "geode": "4.6.0",
-  "gd": { "android": "2.2074", "win": "2.2074" },
-  "id": "jessyjames12045.livecollab",
-  "name": "Live Collab",
+  "geode": "6.0.0",
+  "gd": {
+    "android": "2.2091"
+  },
   "version": "v0.1.0",
-  "developer": "JessyJames12045",
+  "id": "tsundere.live-collab",
+  "name": "Live Collab",
+  "developer": "Tsundere",
   "description": "Edit a level together with a friend using a room code.",
+  "tags": ["editor", "online"],
   "settings": {
     "server-url": {
       "type": "string",
       "name": "Server URL",
-      "default": "wss://live-collab-mdbp.onrender.com"
+      "description": "The collab relay server.",
+      "default": "https://live-collab-mdbp.onrender.com"
     }
   }
 }

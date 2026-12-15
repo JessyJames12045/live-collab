@@ -1,40 +1,73 @@
-const { WebSocketServer } = require("ws");
+// Live Collab relay server (HTTP polling, no dependencies)
+const http = require("http");
 
 const port = process.env.PORT || 8080;
-const wss = new WebSocketServer({ port });
-const rooms = {}; // roomCode -> Set of sockets
+const MAX_LOG = 2000;            // messages kept per room
+const ROOM_TTL = 2 * 60 * 60e3;  // delete rooms idle for 2 hours
 
-wss.on("connection", (ws) => {
-  ws.room = null;
+const rooms = new Map(); // code -> { seq, log: [{seq, client, msg}], touched }
 
-  ws.on("message", (raw) => {
-    let msg;
-    try { msg = JSON.parse(raw); } catch { return; }
+function getRoom(code) {
+  let r = rooms.get(code);
+  if (!r) {
+    r = { seq: 0, log: [], touched: Date.now() };
+    rooms.set(code, r);
+  }
+  r.touched = Date.now();
+  return r;
+}
 
-    // Join a room: { "type": "join", "room": "ABC123" }
-    if (msg.type === "join") {
-      ws.room = msg.room;
-      if (!rooms[ws.room]) rooms[ws.room] = new Set();
-      rooms[ws.room].add(ws);
-      return;
-    }
+function send(res, status, obj) {
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(obj));
+}
 
-    // Forward everything else to the other people in the room
-    if (ws.room && rooms[ws.room]) {
-      for (const client of rooms[ws.room]) {
-        if (client !== ws && client.readyState === 1) {
-          client.send(JSON.stringify(msg));
-        }
-      }
-    }
-  });
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, "http://localhost");
 
-  ws.on("close", () => {
-    if (ws.room && rooms[ws.room]) {
-      rooms[ws.room].delete(ws);
-      if (rooms[ws.room].size === 0) delete rooms[ws.room];
-    }
-  });
+  // Health check
+  if (req.method === "GET" && url.pathname === "/") {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    return res.end("live-collab server ok");
+  }
+
+  // GET /poll?room=ABC&client=ID&since=N  -> messages from OTHER clients
+  if (req.method === "GET" && url.pathname === "/poll") {
+    const code = url.searchParams.get("room");
+    const client = url.searchParams.get("client");
+    const since = parseInt(url.searchParams.get("since") || "0", 10) || 0;
+    if (!code) return send(res, 400, { error: "no room" });
+    const room = getRoom(code);
+    const msgs = room.log.filter((m) => m.seq > since && m.client !== client);
+    return send(res, 200, { seq: room.seq, msgs });
+  }
+
+  // POST /send  body: { room, client, msg }
+  if (req.method === "POST" && url.pathname === "/send") {
+    let body = "";
+    req.on("data", (chunk) => {
+      body += chunk;
+      if (body.length > 1e6) req.destroy();
+    });
+    req.on("end", () => {
+      let data;
+      try { data = JSON.parse(body); } catch { return send(res, 400, { error: "bad json" }); }
+      if (!data.room || !data.client) return send(res, 400, { error: "missing fields" });
+      const room = getRoom(data.room);
+      room.seq += 1;
+      room.log.push({ seq: room.seq, client: data.client, msg: data.msg });
+      if (room.log.length > MAX_LOG) room.log.splice(0, room.log.length - MAX_LOG);
+      send(res, 200, { ok: true, seq: room.seq });
+    });
+    return;
+  }
+
+  send(res, 404, { error: "not found" });
 });
 
-console.log("Server running on port " + port);
+setInterval(() => {
+  const now = Date.now();
+  for (const [code, r] of rooms) if (now - r.touched > ROOM_TTL) rooms.delete(code);
+}, 10 * 60e3);
+
+server.listen(port, () => console.log("Server running on port " + port));
