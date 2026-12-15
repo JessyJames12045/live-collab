@@ -2,7 +2,7 @@
 const http = require("http");
 
 const port = process.env.PORT || 8080;
-const MAX_LOG = 2000;            // messages kept per room
+const MAX_LOG = 5000;            // messages kept per room
 const ROOM_TTL = 2 * 60 * 60e3;  // delete rooms idle for 2 hours
 
 const rooms = new Map(); // code -> { seq, log: [{seq, client, msg}], touched }
