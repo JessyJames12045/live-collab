@@ -9,6 +9,7 @@
 #include <random>
 #include <unordered_map>
 #include <deque>
+#include <unordered_set>
 #include <algorithm>
 
 using namespace geode::prelude;
@@ -57,22 +58,29 @@ static std::string headerValue(std::string const& header, std::string const& key
     return "";
 }
 
+static int channelCount(std::string const& colors) {
+    if (colors.empty()) return 0;
+    return 1 + (int)std::count(colors.begin(), colors.end(), '|');
+}
+
 // A string that changes only when real level settings / colors / song change
 static std::string settingsSnapshot(LevelEditorLayer* ed) {
     auto st = ed ? ed->m_levelSettings : nullptr;
     auto lv = ed ? ed->m_level : nullptr;
     if (!st || !lv) return "";
-    auto header = st->getSaveString();
-    return fmt::format(
-        "{}#{}#{}#{}#{}#{}#{}#{}#{}#{}#{}#{}#{}#{}#{}#{}#{}#{}#{}#{}#{}",
-        headerValue(header, "kS38"),
-        (int)st->m_startMode, (int)st->m_startSpeed, (int)st->m_startMini, (int)st->m_startDual,
-        (int)st->m_mirrorMode, (int)st->m_rotateGameplay, (int)st->m_twoPlayerMode,
-        (int)st->m_platformerMode, st->m_songOffset, (int)st->m_fadeIn, (int)st->m_fadeOut,
-        st->m_backgroundIndex, st->m_groundIndex, st->m_middleGroundIndex, st->m_fontIndex,
-        (int)lv->m_songID, (int)lv->m_audioTrack, lv->m_songIDs, lv->m_sfxIDs,
-        (int)st->m_reverseGameplay
-    );
+    std::string out = headerValue(st->getSaveString(), "kS38");
+    auto add = [&](auto const& v) { out += "#"; out += fmt::to_string(v); };
+    add((int)st->m_startMode); add((int)st->m_startSpeed); add((int)st->m_startMini);
+    add((int)st->m_startDual); add((int)st->m_mirrorMode); add((int)st->m_rotateGameplay);
+    add((int)st->m_twoPlayerMode); add((int)st->m_platformerMode); add(st->m_songOffset);
+    add((int)st->m_fadeIn); add((int)st->m_fadeOut); add(st->m_backgroundIndex);
+    add(st->m_groundIndex); add(st->m_middleGroundIndex); add(st->m_fontIndex);
+    add((int)st->m_reverseGameplay); add(st->m_spawnGroup); add((int)st->m_noTimePenalty);
+    add((int)st->m_isFlipped); add((int)st->m_resetCamera); add(st->m_groundLineIndex);
+    add((int)st->m_dontReset); add((int)st->m_startsWithStartPos);
+    add((int)lv->m_songID); add((int)lv->m_audioTrack);
+    add(std::string(lv->m_songIDs)); add(std::string(lv->m_sfxIDs));
+    return out;
 }
 
 // ---------------------------------------------------------------
@@ -217,7 +225,7 @@ public:
         auto editor = LevelEditorLayer::get();
         if (!editor || !active || !editor->m_objects) return;
 
-        this->sendSettings(editor);
+        this->sendSettings(editor, true);
 
         std::vector<std::string> ids;
         std::string data;
@@ -278,21 +286,38 @@ public:
         )->show();
     }
 
-    void sendSettings(LevelEditorLayer* editor) {
+    // full = take the header from the level string (exactly what gets saved)
+    void sendSettings(LevelEditorLayer* editor, bool full = false) {
         if (!editor || !editor->m_levelSettings || !editor->m_level) return;
+        std::string header = editor->m_levelSettings->getSaveString();
+        if (full) {
+            auto lvl = editor->getLevelString();
+            auto end = lvl.find(';');
+            if (end != std::string::npos && lvl.rfind("H4sI", 0) != 0) {
+                auto h = lvl.substr(0, end + 1);
+                if (h.find("kS38") != std::string::npos) header = h;
+            }
+        }
         matjson::Value m;
         m["type"] = "settings";
-        m["header"] = editor->m_levelSettings->getSaveString();
+        m["header"] = header;
         m["song"] = (int)editor->m_level->m_songID;
         m["track"] = (int)editor->m_level->m_audioTrack;
         m["songs"] = std::string(editor->m_level->m_songIDs);
         m["sfx"] = std::string(editor->m_level->m_sfxIDs);
         this->sendMsg(m);
         lastSettings = settingsSnapshot(editor);
+        if (full) {
+            Notification::create(
+                fmt::format("Sent settings + {} color channels", channelCount(headerValue(header, "kS38"))),
+                NotificationIcon::Info
+            )->show();
+        }
     }
 
     void applySettings(LevelEditorLayer* editor, matjson::Value const& msg) {
         if (!editor || !editor->m_levelSettings || !editor->m_level) return;
+        int colorChannels = 0;
         auto header = msg["header"].asString().unwrapOr("");
         if (!header.empty()) {
             if (auto ns = LevelSettingsObject::objectFromString(header)) {
@@ -313,11 +338,22 @@ public:
                 st->m_middleGroundIndex = ns->m_middleGroundIndex;
                 st->m_fontIndex = ns->m_fontIndex;
                 st->m_reverseGameplay = ns->m_reverseGameplay;
+                st->m_spawnGroup = ns->m_spawnGroup;
+                st->m_noTimePenalty = ns->m_noTimePenalty;
+                st->m_isFlipped = ns->m_isFlipped;
+                st->m_resetCamera = ns->m_resetCamera;
+                st->m_groundLineIndex = ns->m_groundLineIndex;
+                st->m_dontReset = ns->m_dontReset;
+                st->m_startsWithStartPos = ns->m_startsWithStartPos;
             }
             // color channels
             auto colors = headerValue(header, "kS38");
-            if (!colors.empty() && editor->m_effectManager) {
-                editor->m_effectManager->setupFromString(colors);
+            colorChannels = channelCount(colors);
+            if (!colors.empty()) {
+                auto live = editor->m_effectManager;
+                auto fromSettings = editor->m_levelSettings->m_effectManager;
+                if (live) live->setupFromString(colors);
+                if (fromSettings && fromSettings != live) fromSettings->setupFromString(colors);
             }
         }
         editor->m_level->m_songID = (int)msg["song"].asInt().unwrapOr(editor->m_level->m_songID);
@@ -326,11 +362,12 @@ public:
         editor->m_level->m_sfxIDs = msg["sfx"].asString().unwrapOr(editor->m_level->m_sfxIDs);
 
         editor->updateLevelColors();
+        if (editor->m_effectManager) editor->m_effectManager->processColors();
         if (editor->m_objects) editor->updateObjectColors(editor->m_objects);
 
         lastSettings = settingsSnapshot(editor);
         Notification::create(
-            "Level settings & colors synced (reopen the editor to see background/song changes)",
+            fmt::format("Settings synced, {} color channels (reopen editor if background looks old)", colorChannels),
             NotificationIcon::Info
         )->show();
     }
@@ -344,6 +381,54 @@ public:
         auto snap = settingsSnapshot(editor);
         if (snap.empty() || snap == lastSettings) return;
         this->sendSettings(editor);
+    }
+
+    // After undo/redo: compare the whole editor with what we know and send the differences
+    void reconcile() {
+        auto editor = LevelEditorLayer::get();
+        if (!active || !editor || !editor->m_objects) return;
+
+        std::unordered_set<GameObject*> present;
+        std::vector<std::string> ids;
+        std::string data;
+        auto flush = [&] {
+            if (!ids.empty()) {
+                this->sendAdd(ids, data);
+                ids.clear();
+                data.clear();
+            }
+        };
+        for (auto obj : CCArrayExt<GameObject*>(editor->m_objects)) {
+            if (!obj) continue;
+            present.insert(obj);
+            auto it = byObj.find(obj);
+            auto str = withSemicolon(obj->getSaveString(editor));
+            if (it == byObj.end()) {
+                auto id = this->newId();
+                this->track(obj, id);
+                ids.push_back(id);
+                data += str;
+                if (ids.size() >= 150) flush();
+            }
+            else if (lastSent[it->second] != str) {
+                this->sendUpd(it->second, str);
+                lastSent[it->second] = str;
+                pending.erase(it->second);
+            }
+        }
+        flush();
+
+        for (auto it = byObj.begin(); it != byObj.end();) {
+            if (!present.contains(it->first)) {
+                auto id = it->second;
+                this->sendDel(id);
+                byId.erase(id);
+                lastSent.erase(id);
+                pending.erase(id);
+                it = byObj.erase(it);
+            }
+            else ++it;
+        }
     }
 
     void sendUpd(std::string const& id, std::string const& data) {
@@ -582,6 +667,18 @@ class $modify(CollabEditor, LevelEditorLayer) {
             if (!ids.empty()) c.sendAdd(ids, data);
         }
         return arr;
+    }
+
+    void undoLastAction() {
+        LevelEditorLayer::undoLastAction();
+        auto& c = CollabClient::get();
+        if (c.active && !c.applying) c.reconcile();
+    }
+
+    void redoLastAction() {
+        LevelEditorLayer::redoLastAction();
+        auto& c = CollabClient::get();
+        if (c.active && !c.applying) c.reconcile();
     }
 
     void removeObject(GameObject* obj, bool noUndo) {
