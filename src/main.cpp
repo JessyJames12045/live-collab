@@ -1,10 +1,17 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/EditorPauseLayer.hpp>
 #include <Geode/utils/web.hpp>
+#include <Geode/utils/async.hpp>
+#include <Geode/ui/Popup.hpp>
+#include <Geode/ui/TextInput.hpp>
+#include <Geode/ui/Notification.hpp>
+#include <random>
 
 using namespace geode::prelude;
 
-// ---- Connection manager (singleton) ----
+// ---------------------------------------------------------------
+// CollabClient: talks to the relay server with simple HTTP polling
+// ---------------------------------------------------------------
 class CollabClient {
 public:
     static CollabClient& get() {
@@ -13,68 +20,151 @@ public:
     }
 
     std::string room;
-    bool connected = false;
+    std::string clientId;
+    int64_t lastSeq = 0;
+    bool active = false;
+    bool busy = false;
+    bool announcedConnected = false;
 
-    void connect(std::string const& roomCode) {
-        room = roomCode;
+    std::string baseUrl() {
         auto url = Mod::get()->getSettingValue<std::string>("server-url");
-        log::info("Connecting to {} room {}", url, room);
+        while (!url.empty() && url.back() == '/') url.pop_back();
+        return url;
+    }
 
-        m_listener.bind([this](web::WebSocketEvent* ev) {
-            if (ev->isOpen()) {
-                connected = true;
-                m_socket.send(matjson::makeObject({
-                    {"type", "join"}, {"room", room}
-                }).dump());
+    void start(std::string const& code);
+
+    void poll() {
+        if (!active || busy) return;
+        busy = true;
+        auto url = fmt::format(
+            "{}/poll?room={}&client={}&since={}",
+            baseUrl(), room, clientId, lastSeq
+        );
+        async::spawn(web::WebRequest().get(url), [this](web::WebResponse res) {
+            busy = false;
+            if (!active) return;
+            if (!res.ok()) return; // server asleep or no internet: just retry
+            auto json = res.json();
+            if (json.isErr()) return;
+            auto value = json.unwrap();
+
+            if (!announcedConnected) {
+                announcedConnected = true;
                 Notification::create("Collab connected!", NotificationIcon::Success)->show();
             }
-            else if (auto msg = ev->getMessage()) {
-                onMessage(*msg);
+
+            auto msgs = value["msgs"];
+            if (msgs.isArray()) {
+                for (size_t i = 0; i < msgs.size(); i++) {
+                    this->onMessage(msgs[i]["msg"]);
+                }
             }
-            else if (ev->isClosed()) {
-                connected = false;
-                Notification::create("Collab disconnected", NotificationIcon::Error)->show();
-            }
+            lastSeq = value["seq"].asInt().unwrapOr(lastSeq);
         });
-        m_listener.setFilter(m_socket.open(url));
     }
 
-    void send(matjson::Value const& v) {
-        if (connected) m_socket.send(v.dump());
+    void sendMsg(matjson::Value const& msg) {
+        if (!active) return;
+        matjson::Value body;
+        body["room"] = room;
+        body["client"] = clientId;
+        body["msg"] = msg;
+        async::spawn(
+            web::WebRequest().bodyJSON(body).post(this->baseUrl() + "/send"),
+            [](web::WebResponse res) {
+                if (!res.ok()) log::warn("Collab send failed: {}", res.code());
+            }
+        );
     }
 
-    void onMessage(std::string const& raw) {
-        // Step 2 will apply received edits to the editor here.
-        log::info("Received: {}", raw);
-        Notification::create("Got: " + raw, NotificationIcon::Info)->show();
+    void onMessage(matjson::Value const& msg) {
+        // Step 2 will apply received editor changes here.
+        auto type = msg["type"].asString().unwrapOr("");
+        if (type == "ping") {
+            auto text = msg["text"].asString().unwrapOr("hello");
+            Notification::create("Friend: " + text, NotificationIcon::Info)->show();
+        }
+        else {
+            log::info("Collab got message of type {}", type);
+        }
     }
-
-private:
-    web::WebSocket m_socket;
-    EventListener<web::WebSocketFilter> m_listener;
 };
 
-// ---- Popup: type a room code and connect ----
-class CollabPopup : public Popup<> {
+// A tiny node that lives in the editor scene and polls on a timer.
+// When you leave the editor, the scene (and this node) disappears.
+class CollabPoller : public CCNode {
+public:
+    static CollabPoller* create() {
+        auto ret = new CollabPoller();
+        if (ret->init()) {
+            ret->autorelease();
+            ret->schedule(schedule_selector(CollabPoller::tick), 0.4f);
+            return ret;
+        }
+        delete ret;
+        return nullptr;
+    }
+
+    void tick(float) {
+        CollabClient::get().poll();
+    }
+};
+
+void CollabClient::start(std::string const& code) {
+    room = code;
+    lastSeq = 0;
+    busy = false;
+    announcedConnected = false;
+    active = true;
+
+    std::random_device rd;
+    clientId = fmt::format("{:08x}", rd());
+
+    auto scene = CCDirector::get()->getRunningScene();
+    if (!scene) return;
+    if (auto old = scene->getChildByID("collab-poller"_spr)) {
+        old->removeFromParent();
+    }
+    auto poller = CollabPoller::create();
+    poller->setID("collab-poller"_spr);
+    scene->addChild(poller);
+
+    Notification::create(
+        "Joining room " + code + "... (server may take up to a minute to wake)",
+        NotificationIcon::Loading
+    )->show();
+}
+
+// ---------------------------------------------------------------
+// Popup: type a room code, connect, send a test message
+// ---------------------------------------------------------------
+class CollabPopup : public Popup {
 protected:
     TextInput* m_input = nullptr;
 
-    bool setup() override {
+    bool init() {
+        if (!Popup::init(260.f, 160.f)) return false;
         this->setTitle("Live Collab");
 
-        m_input = TextInput::create(180.f, "Room code", "bigFont.fnt");
-        m_input->setFilter("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789");
+        m_input = TextInput::create(180.f, "Room code");
+        m_input->setCommonFilter(CommonFilter::Alphanumeric);
         m_input->setMaxCharCount(12);
-        m_input->setPosition(m_mainLayer->getContentSize() / 2 + CCPoint(0, 15));
-        m_mainLayer->addChild(m_input);
+        if (!CollabClient::get().room.empty()) {
+            m_input->setString(CollabClient::get().room);
+        }
+        m_mainLayer->addChildAtPosition(m_input, Anchor::Center, {0.f, 20.f});
 
-        auto btn = CCMenuItemSpriteExtra::create(
+        auto connectBtn = CCMenuItemSpriteExtra::create(
             ButtonSprite::create("Connect"), this, menu_selector(CollabPopup::onConnect)
         );
-        m_buttonMenu->addChild(btn);
-        btn->setPosition(m_buttonMenu->convertToNodeSpace(
-            m_mainLayer->convertToWorldSpace(CCPoint(m_mainLayer->getContentSize().width / 2, 35.f))
-        ));
+        m_buttonMenu->addChildAtPosition(connectBtn, Anchor::Bottom, {-55.f, 40.f});
+
+        auto testBtn = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Test"), this, menu_selector(CollabPopup::onTest)
+        );
+        m_buttonMenu->addChildAtPosition(testBtn, Anchor::Bottom, {55.f, 40.f});
+
         return true;
     }
 
@@ -84,14 +174,26 @@ protected:
             FLAlertLayer::create("Oops", "Enter a room code first.", "OK")->show();
             return;
         }
-        CollabClient::get().connect(code);
+        CollabClient::get().start(code);
         this->onClose(nullptr);
+    }
+
+    void onTest(CCObject*) {
+        if (!CollabClient::get().active) {
+            FLAlertLayer::create("Oops", "Connect to a room first.", "OK")->show();
+            return;
+        }
+        matjson::Value msg;
+        msg["type"] = "ping";
+        msg["text"] = "hello from your friend!";
+        CollabClient::get().sendMsg(msg);
+        Notification::create("Test sent", NotificationIcon::Success)->show();
     }
 
 public:
     static CollabPopup* create() {
         auto ret = new CollabPopup();
-        if (ret->initAnchored(260.f, 150.f)) {
+        if (ret->init()) {
             ret->autorelease();
             return ret;
         }
@@ -100,27 +202,27 @@ public:
     }
 };
 
-// ---- Add a Collab button to the editor pause menu ----
+// ---------------------------------------------------------------
+// Collab button in the editor pause menu
+// ---------------------------------------------------------------
 class $modify(CollabPauseLayer, EditorPauseLayer) {
-    bool init(LevelEditorLayer* lel) {
-        if (!EditorPauseLayer::init(lel)) return false;
+    bool init(LevelEditorLayer* editor) {
+        if (!EditorPauseLayer::init(editor)) return false;
 
-        auto menu = this->getChildByID("guidelines-menu");
-        if (!menu) menu = this->getChildByType<CCMenu>(0);
+        auto winSize = CCDirector::get()->getWinSize();
+        auto menu = CCMenu::create();
+        menu->setPosition({winSize.width - 55.f, 35.f});
 
         auto btn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Collab", "bigFont.fnt", "GJ_button_01.png", 0.6f),
-            this, menu_selector(CollabPauseLayer::onCollab)
+            ButtonSprite::create("Collab"), this, menu_selector(CollabPauseLayer::onCollab)
         );
         btn->setID("collab-button"_spr);
-        if (menu) {
-            menu->addChild(btn);
-            menu->updateLayout();
-        }
+        menu->addChild(btn);
+        this->addChild(menu);
         return true;
     }
 
     void onCollab(CCObject*) {
-        CollabPopup::create()->show();
+        if (auto popup = CollabPopup::create()) popup->show();
     }
 };
