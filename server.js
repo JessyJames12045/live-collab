@@ -48,7 +48,18 @@ const server = http.createServer((req, res) => {
         else if (c !== client) presence.push({ client: c, msg: p.msg });
       }
     }
-    return send(res, 200, { seq: room.seq, msgs, presence });
+    return send(res, 200, { seq: room.seq, msgs, presence, pseq: room.pseq || 0 });
+  }
+
+  // GET /play?room=ABC&client=ID&since=N -> live playtest samples from the others
+  if (req.method === "GET" && url.pathname === "/play") {
+    const code = url.searchParams.get("room");
+    const client = url.searchParams.get("client");
+    const since = parseInt(url.searchParams.get("since") || "0", 10) || 0;
+    if (!code) return send(res, 400, { error: "no room" });
+    const room = getRoom(code);
+    const play = (room.play || []).filter((e) => e.seq > since && e.client !== client);
+    return send(res, 200, { seq: room.pseq || 0, play });
   }
 
   // POST /send  body: { room, client, msg }
@@ -67,6 +78,14 @@ const server = http.createServer((req, res) => {
       if (data.msg && data.msg.type === "presence") {
         if (!room.presence) room.presence = new Map();
         room.presence.set(data.client, { msg: data.msg, ts: Date.now() });
+        return send(res, 200, { ok: true });
+      }
+      // live playtest samples: short-lived, not kept in the normal log
+      if (data.msg && data.msg.type === "play") {
+        room.pseq = (room.pseq || 0) + 1;
+        if (!room.play) room.play = [];
+        room.play.push({ seq: room.pseq, client: data.client, data: data.msg.data });
+        if (room.play.length > 400) room.play.splice(0, room.play.length - 400);
         return send(res, 200, { ok: true });
       }
       room.seq += 1;
