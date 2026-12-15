@@ -559,4 +559,150 @@ class $modify(CollabEditor, LevelEditorLayer) {
         auto& c = CollabClient::get();
         if (obj && c.active && !c.applying && !c.byObj.contains(obj)) {
             auto id = c.newId();
-            c.track(obj, 
+            c.track(obj, id);
+            c.sendAdd({id}, withSemicolon(obj->getSaveString(this)));
+        }
+        return obj;
+    }
+
+    // paste, undo/redo and similar actions create objects this way
+    CCArray* createObjectsFromString(std::string const& str, bool noUndo, bool noLimit) {
+        auto arr = LevelEditorLayer::createObjectsFromString(str, noUndo, noLimit);
+        auto& c = CollabClient::get();
+        if (arr && c.active && !c.applying) {
+            std::vector<std::string> ids;
+            std::string data;
+            for (auto obj : CCArrayExt<GameObject*>(arr)) {
+                if (!obj || c.byObj.contains(obj)) continue;
+                auto id = c.newId();
+                c.track(obj, id);
+                ids.push_back(id);
+                data += withSemicolon(obj->getSaveString(this));
+            }
+            if (!ids.empty()) c.sendAdd(ids, data);
+        }
+        return arr;
+    }
+
+    void removeObject(GameObject* obj, bool noUndo) {
+        auto& c = CollabClient::get();
+        if (obj && c.active) {
+            auto it = c.byObj.find(obj);
+            if (it != c.byObj.end()) {
+                auto id = it->second;
+                c.byObj.erase(it);
+                c.byId.erase(id);
+                c.lastSent.erase(id);
+                c.pending.erase(id);
+                if (!c.applying) c.sendDel(id);
+            }
+        }
+        LevelEditorLayer::removeObject(obj, noUndo);
+    }
+};
+
+// ---------------------------------------------------------------
+// Popup: room code, connect, test, send level
+// ---------------------------------------------------------------
+class CollabPopup : public Popup {
+protected:
+    TextInput* m_input = nullptr;
+
+    bool init() {
+        if (!Popup::init(270.f, 200.f)) return false;
+        this->setTitle("Live Collab");
+
+        m_input = TextInput::create(180.f, "Room code");
+        m_input->setCommonFilter(CommonFilter::Alphanumeric);
+        m_input->setMaxCharCount(12);
+        if (!CollabClient::get().room.empty()) {
+            m_input->setString(CollabClient::get().room);
+        }
+        m_mainLayer->addChildAtPosition(m_input, Anchor::Center, {0.f, 50.f});
+
+        auto connectBtn = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Connect"), this, menu_selector(CollabPopup::onConnect)
+        );
+        m_buttonMenu->addChildAtPosition(connectBtn, Anchor::Center, {-55.f, 5.f});
+
+        auto testBtn = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Test"), this, menu_selector(CollabPopup::onTest)
+        );
+        m_buttonMenu->addChildAtPosition(testBtn, Anchor::Center, {55.f, 5.f});
+
+        auto levelBtn = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Send my level"), this, menu_selector(CollabPopup::onSendLevel)
+        );
+        m_buttonMenu->addChildAtPosition(levelBtn, Anchor::Center, {0.f, -45.f});
+
+        return true;
+    }
+
+    void onConnect(CCObject*) {
+        auto code = m_input->getString();
+        if (code.empty()) {
+            FLAlertLayer::create("Oops", "Enter a room code first.", "OK")->show();
+            return;
+        }
+        CollabClient::get().start(code);
+        this->onClose(nullptr);
+    }
+
+    void onTest(CCObject*) {
+        if (!CollabClient::get().active) {
+            FLAlertLayer::create("Oops", "Connect to a room first.", "OK")->show();
+            return;
+        }
+        matjson::Value msg;
+        msg["type"] = "ping";
+        msg["text"] = "hello from your friend!";
+        CollabClient::get().sendMsg(msg);
+        Notification::create("Test sent", NotificationIcon::Success)->show();
+    }
+
+    void onSendLevel(CCObject*) {
+        if (!CollabClient::get().active) {
+            FLAlertLayer::create("Oops", "Connect to a room first.", "OK")->show();
+            return;
+        }
+        CollabClient::get().sendWholeLevel();
+    }
+
+public:
+    static CollabPopup* create() {
+        auto ret = new CollabPopup();
+        if (ret->init()) {
+            ret->autorelease();
+            return ret;
+        }
+        delete ret;
+        return nullptr;
+    }
+};
+
+// ---------------------------------------------------------------
+// Collab button in the editor pause menu (small, top-left)
+// ---------------------------------------------------------------
+class $modify(CollabPauseLayer, EditorPauseLayer) {
+    bool init(LevelEditorLayer* editor) {
+        if (!EditorPauseLayer::init(editor)) return false;
+
+        auto winSize = CCDirector::get()->getWinSize();
+        auto menu = CCMenu::create();
+        menu->setPosition({60.f, winSize.height - 30.f});
+
+        auto spr = ButtonSprite::create("Collab");
+        spr->setScale(0.6f);
+        auto btn = CCMenuItemSpriteExtra::create(
+            spr, this, menu_selector(CollabPauseLayer::onCollab)
+        );
+        btn->setID("collab-button"_spr);
+        menu->addChild(btn);
+        this->addChild(menu);
+        return true;
+    }
+
+    void onCollab(CCObject*) {
+        if (auto popup = CollabPopup::create()) popup->show();
+    }
+};
