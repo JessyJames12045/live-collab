@@ -1,16 +1,43 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/EditorPauseLayer.hpp>
+#include <Geode/modify/LevelEditorLayer.hpp>
 #include <Geode/utils/web.hpp>
 #include <Geode/utils/async.hpp>
 #include <Geode/ui/Popup.hpp>
 #include <Geode/ui/TextInput.hpp>
 #include <Geode/ui/Notification.hpp>
 #include <random>
+#include <unordered_map>
 
 using namespace geode::prelude;
 
+static std::string joinIds(std::vector<std::string> const& ids) {
+    std::string out;
+    for (size_t i = 0; i < ids.size(); i++) {
+        if (i) out += ",";
+        out += ids[i];
+    }
+    return out;
+}
+
+static std::vector<std::string> splitIds(std::string const& s) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (char c : s) {
+        if (c == ',') { if (!cur.empty()) out.push_back(cur); cur.clear(); }
+        else cur += c;
+    }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+
+static std::string withSemicolon(std::string s) {
+    if (s.empty() || s.back() != ';') s += ";";
+    return s;
+}
+
 // ---------------------------------------------------------------
-// CollabClient: talks to the relay server with simple HTTP polling
+// CollabClient: relay server over HTTP polling + object syncing
 // ---------------------------------------------------------------
 class CollabClient {
 public:
@@ -25,6 +52,12 @@ public:
     bool active = false;
     bool busy = false;
     bool announcedConnected = false;
+    bool applying = false; // true while we apply a friend's edit (prevents echo loops)
+    int counter = 0;
+
+    // shared object id <-> local object
+    std::unordered_map<std::string, GameObject*> byId;
+    std::unordered_map<GameObject*, std::string> byObj;
 
     std::string baseUrl() {
         auto url = Mod::get()->getSettingValue<std::string>("server-url");
@@ -32,7 +65,18 @@ public:
         return url;
     }
 
+    std::string newId() {
+        return fmt::format("{}-{}", clientId, ++counter);
+    }
+
     void start(std::string const& code);
+
+    void stop() {
+        active = false;
+        busy = false;
+        byId.clear();
+        byObj.clear();
+    }
 
     void poll() {
         if (!active || busy) return;
@@ -78,15 +122,94 @@ public:
         );
     }
 
+    void sendAdd(std::vector<std::string> const& ids, std::string const& data) {
+        matjson::Value m;
+        m["type"] = "add";
+        m["ids"] = joinIds(ids);
+        m["data"] = data;
+        this->sendMsg(m);
+    }
+
+    void sendDel(std::string const& id) {
+        matjson::Value m;
+        m["type"] = "del";
+        m["ids"] = id;
+        this->sendMsg(m);
+    }
+
+    // Send every object that is currently in the editor to the room.
+    void sendWholeLevel() {
+        auto editor = LevelEditorLayer::get();
+        if (!editor || !active || !editor->m_objects) return;
+
+        std::vector<std::string> ids;
+        std::string data;
+        int total = 0;
+        auto flush = [&] {
+            if (!ids.empty()) {
+                this->sendAdd(ids, data);
+                ids.clear();
+                data.clear();
+            }
+        };
+        for (auto obj : CCArrayExt<GameObject*>(editor->m_objects)) {
+            if (!obj || byObj.contains(obj)) continue;
+            auto id = this->newId();
+            byId[id] = obj;
+            byObj[obj] = id;
+            ids.push_back(id);
+            data += withSemicolon(obj->getSaveString(editor));
+            total++;
+            if (ids.size() >= 150) flush();
+        }
+        flush();
+        Notification::create(
+            fmt::format("Sent {} objects", total), NotificationIcon::Success
+        )->show();
+    }
+
     void onMessage(matjson::Value const& msg) {
-        // Step 2 will apply received editor changes here.
         auto type = msg["type"].asString().unwrapOr("");
+        auto editor = LevelEditorLayer::get();
+
         if (type == "ping") {
             auto text = msg["text"].asString().unwrapOr("hello");
             Notification::create("Friend: " + text, NotificationIcon::Info)->show();
         }
-        else {
-            log::info("Collab got message of type {}", type);
+        else if (type == "add" && editor) {
+            auto ids = splitIds(msg["ids"].asString().unwrapOr(""));
+            auto data = msg["data"].asString().unwrapOr("");
+            if (data.empty()) return;
+
+            applying = true;
+            auto created = editor->createObjectsFromString(data, true, true);
+            applying = false;
+
+            if (created) {
+                size_t i = 0;
+                for (auto obj : CCArrayExt<GameObject*>(created)) {
+                    if (i < ids.size() && obj) {
+                        byId[ids[i]] = obj;
+                        byObj[obj] = ids[i];
+                    }
+                    i++;
+                }
+            }
+        }
+        else if (type == "del" && editor) {
+            for (auto const& id : splitIds(msg["ids"].asString().unwrapOr(""))) {
+                auto it = byId.find(id);
+                if (it == byId.end()) continue;
+                auto obj = it->second;
+                byId.erase(it);
+                byObj.erase(obj);
+                // only touch the object if it still exists in the editor
+                if (!editor->m_objects || !editor->m_objects->containsObject(obj)) continue;
+                if (editor->m_editorUI) editor->m_editorUI->deselectObject(obj);
+                applying = true;
+                editor->removeObject(obj, true);
+                applying = false;
+            }
         }
     }
 };
@@ -109,23 +232,33 @@ public:
     void tick(float) {
         CollabClient::get().poll();
     }
+
+    void onExit() override {
+        CCNode::onExit();
+        CollabClient::get().stop(); // leaving the editor ends the session
+    }
 };
 
 void CollabClient::start(std::string const& code) {
+    auto scene = CCDirector::get()->getRunningScene();
+    if (!scene) return;
+    if (auto old = scene->getChildByID("collab-poller"_spr)) {
+        old->removeFromParent(); // calls stop()
+    }
+
     room = code;
     lastSeq = 0;
     busy = false;
     announcedConnected = false;
+    applying = false;
+    counter = 0;
+    byId.clear();
+    byObj.clear();
     active = true;
 
     std::random_device rd;
     clientId = fmt::format("{:08x}", rd());
 
-    auto scene = CCDirector::get()->getRunningScene();
-    if (!scene) return;
-    if (auto old = scene->getChildByID("collab-poller"_spr)) {
-        old->removeFromParent();
-    }
     auto poller = CollabPoller::create();
     poller->setID("collab-poller"_spr);
     scene->addChild(poller);
@@ -137,14 +270,65 @@ void CollabClient::start(std::string const& code) {
 }
 
 // ---------------------------------------------------------------
-// Popup: type a room code, connect, send a test message
+// Editor hooks: send my edits to the room
+// ---------------------------------------------------------------
+class $modify(CollabEditor, LevelEditorLayer) {
+    GameObject* createObject(int key, CCPoint position, bool noUndo) {
+        auto obj = LevelEditorLayer::createObject(key, position, noUndo);
+        auto& c = CollabClient::get();
+        if (obj && c.active && !c.applying && !c.byObj.contains(obj)) {
+            auto id = c.newId();
+            c.byId[id] = obj;
+            c.byObj[obj] = id;
+            c.sendAdd({id}, withSemicolon(obj->getSaveString(this)));
+        }
+        return obj;
+    }
+
+    // paste, undo/redo and similar actions create objects this way
+    CCArray* createObjectsFromString(std::string const& str, bool noUndo, bool noLimit) {
+        auto arr = LevelEditorLayer::createObjectsFromString(str, noUndo, noLimit);
+        auto& c = CollabClient::get();
+        if (arr && c.active && !c.applying) {
+            std::vector<std::string> ids;
+            std::string data;
+            for (auto obj : CCArrayExt<GameObject*>(arr)) {
+                if (!obj || c.byObj.contains(obj)) continue;
+                auto id = c.newId();
+                c.byId[id] = obj;
+                c.byObj[obj] = id;
+                ids.push_back(id);
+                data += withSemicolon(obj->getSaveString(this));
+            }
+            if (!ids.empty()) c.sendAdd(ids, data);
+        }
+        return arr;
+    }
+
+    void removeObject(GameObject* obj, bool noUndo) {
+        auto& c = CollabClient::get();
+        if (obj && c.active) {
+            auto it = c.byObj.find(obj);
+            if (it != c.byObj.end()) {
+                auto id = it->second;
+                c.byObj.erase(it);
+                c.byId.erase(id);
+                if (!c.applying) c.sendDel(id);
+            }
+        }
+        LevelEditorLayer::removeObject(obj, noUndo);
+    }
+};
+
+// ---------------------------------------------------------------
+// Popup: room code, connect, test, send level
 // ---------------------------------------------------------------
 class CollabPopup : public Popup {
 protected:
     TextInput* m_input = nullptr;
 
     bool init() {
-        if (!Popup::init(260.f, 160.f)) return false;
+        if (!Popup::init(270.f, 200.f)) return false;
         this->setTitle("Live Collab");
 
         m_input = TextInput::create(180.f, "Room code");
@@ -153,17 +337,22 @@ protected:
         if (!CollabClient::get().room.empty()) {
             m_input->setString(CollabClient::get().room);
         }
-        m_mainLayer->addChildAtPosition(m_input, Anchor::Center, {0.f, 20.f});
+        m_mainLayer->addChildAtPosition(m_input, Anchor::Center, {0.f, 50.f});
 
         auto connectBtn = CCMenuItemSpriteExtra::create(
             ButtonSprite::create("Connect"), this, menu_selector(CollabPopup::onConnect)
         );
-        m_buttonMenu->addChildAtPosition(connectBtn, Anchor::Bottom, {-55.f, 40.f});
+        m_buttonMenu->addChildAtPosition(connectBtn, Anchor::Center, {-55.f, 5.f});
 
         auto testBtn = CCMenuItemSpriteExtra::create(
             ButtonSprite::create("Test"), this, menu_selector(CollabPopup::onTest)
         );
-        m_buttonMenu->addChildAtPosition(testBtn, Anchor::Bottom, {55.f, 40.f});
+        m_buttonMenu->addChildAtPosition(testBtn, Anchor::Center, {55.f, 5.f});
+
+        auto levelBtn = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Send my level"), this, menu_selector(CollabPopup::onSendLevel)
+        );
+        m_buttonMenu->addChildAtPosition(levelBtn, Anchor::Center, {0.f, -45.f});
 
         return true;
     }
@@ -190,6 +379,14 @@ protected:
         Notification::create("Test sent", NotificationIcon::Success)->show();
     }
 
+    void onSendLevel(CCObject*) {
+        if (!CollabClient::get().active) {
+            FLAlertLayer::create("Oops", "Connect to a room first.", "OK")->show();
+            return;
+        }
+        CollabClient::get().sendWholeLevel();
+    }
+
 public:
     static CollabPopup* create() {
         auto ret = new CollabPopup();
@@ -203,7 +400,7 @@ public:
 };
 
 // ---------------------------------------------------------------
-// Collab button in the editor pause menu
+// Collab button in the editor pause menu (small, top-left)
 // ---------------------------------------------------------------
 class $modify(CollabPauseLayer, EditorPauseLayer) {
     bool init(LevelEditorLayer* editor) {
@@ -211,10 +408,12 @@ class $modify(CollabPauseLayer, EditorPauseLayer) {
 
         auto winSize = CCDirector::get()->getWinSize();
         auto menu = CCMenu::create();
-        menu->setPosition({winSize.width - 55.f, 35.f});
+        menu->setPosition({60.f, winSize.height - 30.f});
 
+        auto spr = ButtonSprite::create("Collab");
+        spr->setScale(0.6f);
         auto btn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Collab"), this, menu_selector(CollabPauseLayer::onCollab)
+            spr, this, menu_selector(CollabPauseLayer::onCollab)
         );
         btn->setID("collab-button"_spr);
         menu->addChild(btn);
