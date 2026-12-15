@@ -39,7 +39,16 @@ const server = http.createServer((req, res) => {
     if (!code) return send(res, 400, { error: "no room" });
     const room = getRoom(code);
     const msgs = room.log.filter((m) => m.seq > since && m.client !== client);
-    return send(res, 200, { seq: room.seq, msgs });
+    // who else is here (cursor/selection), only if seen in the last 12 seconds
+    const presence = [];
+    if (room.presence) {
+      const now = Date.now();
+      for (const [c, p] of room.presence) {
+        if (now - p.ts >= 12000) room.presence.delete(c);
+        else if (c !== client) presence.push({ client: c, msg: p.msg });
+      }
+    }
+    return send(res, 200, { seq: room.seq, msgs, presence });
   }
 
   // POST /send  body: { room, client, msg }
@@ -54,6 +63,12 @@ const server = http.createServer((req, res) => {
       try { data = JSON.parse(body); } catch { return send(res, 400, { error: "bad json" }); }
       if (!data.room || !data.client) return send(res, 400, { error: "missing fields" });
       const room = getRoom(data.room);
+      // presence is not stored in the log, only the latest one per person
+      if (data.msg && data.msg.type === "presence") {
+        if (!room.presence) room.presence = new Map();
+        room.presence.set(data.client, { msg: data.msg, ts: Date.now() });
+        return send(res, 200, { ok: true });
+      }
       room.seq += 1;
       room.log.push({ seq: room.seq, client: data.client, msg: data.msg });
       if (room.log.length > MAX_LOG) room.log.splice(0, room.log.length - MAX_LOG);
