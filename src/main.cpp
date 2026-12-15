@@ -11,6 +11,7 @@
 #include <deque>
 #include <unordered_set>
 #include <cmath>
+#include <chrono>
 #include <algorithm>
 
 using namespace geode::prelude;
@@ -83,6 +84,71 @@ static ccColor4F peerColor(std::string const& id) {
     return palette[std::hash<std::string>{}(id) % 6];
 }
 
+static double nowMs() {
+    using namespace std::chrono;
+    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
+
+static std::vector<std::string> splitChar(std::string const& str, char sep) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (char c : str) {
+        if (c == sep) { out.push_back(cur); cur.clear(); }
+        else cur += c;
+    }
+    out.push_back(cur);
+    return out;
+}
+
+// "mode,x,y,rot,flags,scale,anim"
+static bool parsePlayer(std::string const& str, int& mode, float& x, float& y, float& rot,
+                        int& flags, float& scale, std::string& anim) {
+    auto p = splitChar(str, ',');
+    if (p.size() < 7) return false;
+    mode = std::atoi(p[0].c_str());
+    x = std::strtof(p[1].c_str(), nullptr);
+    y = std::strtof(p[2].c_str(), nullptr);
+    rot = std::strtof(p[3].c_str(), nullptr);
+    flags = std::atoi(p[4].c_str());
+    scale = std::strtof(p[5].c_str(), nullptr);
+    anim = p[6];
+    return true;
+}
+
+// one player (cube/ship/ball/ufo/wave/robot/spider/swing) as text
+static std::string playerSample(PlayerObject* p) {
+    int mode = 0;
+    if (p->m_isShip) mode = 1;
+    else if (p->m_isBall) mode = 2;
+    else if (p->m_isBird) mode = 3;
+    else if (p->m_isDart) mode = 4;
+    else if (p->m_isRobot) mode = 5;
+    else if (p->m_isSpider) mode = 6;
+    else if (p->m_isSwing) mode = 7;
+    float rot = p->getRotation();
+    if (p->m_mainLayer) rot += p->m_mainLayer->getRotation();
+    int flags = (p->m_isUpsideDown ? 1 : 0) | (p->m_isOnGround ? 2 : 0);
+    float scale = p->m_vehicleSize > 0.05f ? p->m_vehicleSize : 1.f;
+    std::string anim = "-";
+    if (mode == 5 || mode == 6) {
+        anim = std::string(p->m_currentRobotAnimation);
+        if (anim.empty()) anim = "-";
+    }
+    return fmt::format("{},{:.1f},{:.1f},{:.1f},{},{:.2f},{}", mode, p->getPositionX(), p->getPositionY(), rot, flags, scale, anim);
+}
+
+// true while the level settings or the song picker are open
+static bool settingsPopupOpen() {
+    auto scene = CCDirector::get()->getRunningScene();
+    if (!scene || !scene->getChildren()) return false;
+    for (auto child : CCArrayExt<CCNode*>(scene->getChildren())) {
+        if (!child) continue;
+        if (typeinfo_cast<LevelSettingsLayer*>(child)) return true;
+        if (typeinfo_cast<CustomSongLayer*>(child)) return true;
+    }
+    return false;
+}
+
 static std::string myName() {
     std::string n;
     if (auto am = GJAccountManager::get()) n = am->m_username;
@@ -128,8 +194,6 @@ static std::string settingsSnapshot(LevelEditorLayer* ed) {
     add((int)st->m_reverseGameplay); add(st->m_spawnGroup); add((int)st->m_noTimePenalty);
     add((int)st->m_isFlipped); add((int)st->m_resetCamera); add(st->m_groundLineIndex);
     add((int)st->m_dontReset); add((int)st->m_startsWithStartPos);
-    add((int)lv->m_songID); add((int)lv->m_audioTrack);
-    add(std::string(lv->m_songIDs)); add(std::string(lv->m_sfxIDs));
     return out;
 }
 
@@ -175,6 +239,8 @@ public:
         int icon = 1;
         ccColor3B c1 = {255, 255, 255};
         ccColor3B c2 = {255, 255, 255};
+        bool playing = false;
+        std::vector<int> modeIcons = {1, 1, 1, 1, 1, 1, 1, 1}; // cube ship ball ufo wave robot spider swing
     };
     std::unordered_map<std::string, Peer> peers;
     Ref<CCDrawNode> overlay;
@@ -185,7 +251,40 @@ public:
     int presenceTick = 0;
     std::string lastPresenceKey;
     int session = 0;
+
+    // ---- live view of someone else's playtest
+    struct Sample {
+        double t = 0;
+        int mode = 0, flags = 0;
+        float x = 0, y = 0, rot = 0, scale = 1;
+        std::string anim;
+        bool hasP2 = false;
+        int mode2 = 0, flags2 = 0;
+        float x2 = 0, y2 = 0, rot2 = 0, scale2 = 1;
+        std::string anim2;
+    };
+    struct Ghost {
+        std::deque<Sample> q;
+        double offset = 0;
+        bool synced = false;
+        double lastArrival = 0;
+        Ref<SimplePlayer> p1, p2;
+        int mode1 = -1, mode2 = -1;
+        std::string anim1, anim2;
+        Ref<CCLabelBMFont> label;
+    };
+    std::unordered_map<std::string, Ghost> ghosts;
+    int64_t playSeq = -1;
+    bool playPollBusy = false;
+    // my own playtest, sent to the others
+    bool amPlaying = false;
+    bool playSendBusy = false;
+    double lastSampleT = 0, lastPlaySendT = 0;
+    std::vector<std::string> outSamples;
+
     bool baselineSettings = false;
+    matjson::Value pendingSettings;
+    bool hasPendingSettings = false;
 
     // arrows/icons at the screen edge for people who are far away
     struct HudItem {
@@ -244,6 +343,18 @@ public:
         if (hud) hud->removeFromParent();
         hud = nullptr;
         hudItems.clear();
+        hasPendingSettings = false;
+        for (auto& [k, g] : ghosts) {
+            if (g.p1) g.p1->removeFromParent();
+            if (g.p2) g.p2->removeFromParent();
+            if (g.label) g.label->removeFromParent();
+        }
+        ghosts.clear();
+        playSeq = -1;
+        playPollBusy = false;
+        playSendBusy = false;
+        amPlaying = false;
+        outSamples.clear();
     }
 
     void poll() {
@@ -304,10 +415,21 @@ public:
                         (GLubyte)m["b2"].asInt().unwrapOr(255)
                     };
                     pr.sel = splitIds(m["sel"].asString().unwrapOr(""));
+                    pr.playing = m["playing"].asBool().unwrapOr(false);
+                    auto iconList = splitIds(m["icons"].asString().unwrapOr(""));
+                    if (iconList.size() >= 8) {
+                        for (size_t k = 0; k < 8; k++) pr.modeIcons[k] = std::atoi(iconList[k].c_str());
+                    }
                     np[cid] = std::move(pr);
                 }
             }
             peers = std::move(np);
+            bool anyPlaying = false;
+            for (auto const& [c, pr] : peers) {
+                if (pr.playing) anyPlaying = true;
+            }
+            // keep up with the latest playtest data while nobody plays, so old samples are never replayed
+            if (!anyPlaying) playSeq = (int64_t)value["pseq"].asInt().unwrapOr(playSeq);
             this->redrawPeers();
         });
     }
@@ -437,10 +559,12 @@ public:
         matjson::Value m;
         m["type"] = "settings";
         m["header"] = header;
-        m["song"] = (int)editor->m_level->m_songID;
-        m["track"] = (int)editor->m_level->m_audioTrack;
-        m["songs"] = std::string(editor->m_level->m_songIDs);
-        m["sfx"] = std::string(editor->m_level->m_sfxIDs);
+        if (full) { // the song is only sent when you press "Send my level"
+            m["song"] = (int)editor->m_level->m_songID;
+            m["track"] = (int)editor->m_level->m_audioTrack;
+            m["songs"] = std::string(editor->m_level->m_songIDs);
+            m["sfx"] = std::string(editor->m_level->m_sfxIDs);
+        }
         this->sendMsg(m);
         lastSettings = settingsSnapshot(editor);
         if (full) {
@@ -506,10 +630,12 @@ public:
                 if (fromSettings && fromSettings != live) fromSettings->setupFromString(colors);
             }
         }
-        editor->m_level->m_songID = (int)msg["song"].asInt().unwrapOr(editor->m_level->m_songID);
-        editor->m_level->m_audioTrack = (int)msg["track"].asInt().unwrapOr(editor->m_level->m_audioTrack);
-        editor->m_level->m_songIDs = msg["songs"].asString().unwrapOr(editor->m_level->m_songIDs);
-        editor->m_level->m_sfxIDs = msg["sfx"].asString().unwrapOr(editor->m_level->m_sfxIDs);
+        if (msg.contains("song")) {
+            editor->m_level->m_songID = (int)msg["song"].asInt().unwrapOr(editor->m_level->m_songID);
+            editor->m_level->m_audioTrack = (int)msg["track"].asInt().unwrapOr(editor->m_level->m_audioTrack);
+            editor->m_level->m_songIDs = msg["songs"].asString().unwrapOr(editor->m_level->m_songIDs);
+            editor->m_level->m_sfxIDs = msg["sfx"].asString().unwrapOr(editor->m_level->m_sfxIDs);
+        }
 
         editor->updateLevelColors();
         if (editor->m_effectManager) editor->m_effectManager->processColors();
@@ -525,9 +651,15 @@ public:
     // send level settings/colors when they change (about every second)
     int settingsTick = 0;
     void checkSettings() {
-        if (++settingsTick % 3 != 0) return;
         auto editor = LevelEditorLayer::get();
         if (!active || !editor) return;
+        if (settingsPopupOpen()) return; // never touch settings while the settings/song popup is open
+        if (hasPendingSettings) {
+            hasPendingSettings = false;
+            this->applySettings(editor, pendingSettings);
+            return;
+        }
+        if (++settingsTick % 3 != 0) return;
         auto snap = settingsSnapshot(editor);
         if (snap.empty() || snap == lastSettings) return;
         this->sendSettings(editor);
@@ -558,7 +690,7 @@ public:
         }
         addSel(ui->m_selectedObject);
 
-        auto key = fmt::format("{}|{}|{}|{}", joinIds(sel), (int)(x / 3), (int)(y / 3), (int)(vw / 6));
+        auto key = fmt::format("{}|{}|{}|{}|{}", joinIds(sel), (int)(x / 3), (int)(y / 3), (int)(vw / 6), amPlaying);
         ++presenceTick;
         if (key == lastPresenceKey && presenceTick % 10 != 0) return; // heartbeat every ~3s
         if (presenceBusy) return;
@@ -578,6 +710,12 @@ public:
         msg["y"] = (double)y;
         msg["w"] = (double)vw;
         msg["h"] = (double)vh;
+        msg["playing"] = amPlaying;
+        msg["icons"] = fmt::format(
+            "{},{},{},{},{},{},{},{}", gm->getPlayerFrame(), gm->getPlayerShip(), gm->getPlayerBall(),
+            gm->getPlayerBird(), gm->getPlayerDart(), gm->getPlayerRobot(), gm->getPlayerSpider(),
+            gm->getPlayerSwing()
+        );
         msg["sel"] = joinIds(sel);
         matjson::Value body;
         body["room"] = room;
@@ -786,6 +924,214 @@ public:
         }
     }
 
+    // ---------- my own playtest -> the others ----------
+    void samplePlayers() {
+        auto editor = LevelEditorLayer::get();
+        bool playing = active && editor && editor->m_player1 && (int)editor->m_playbackMode != 0;
+        amPlaying = playing;
+        if (!playing) {
+            outSamples.clear();
+            return;
+        }
+        double t = nowMs();
+        if (t - lastSampleT >= 30.0) { // about 33 times per second
+            lastSampleT = t;
+            std::string smp = fmt::format("{:.0f},", t) + playerSample(editor->m_player1);
+            if (editor->m_gameState.m_isDualMode && editor->m_player2) {
+                smp += "~" + playerSample(editor->m_player2);
+            }
+            outSamples.push_back(std::move(smp));
+            if (outSamples.size() > 300) outSamples.erase(outSamples.begin(), outSamples.begin() + 100);
+        }
+        if (t - lastPlaySendT >= 110.0 && !playSendBusy && !outSamples.empty()) {
+            lastPlaySendT = t;
+            std::string data;
+            for (size_t i = 0; i < outSamples.size(); i++) {
+                if (i) data += "|";
+                data += outSamples[i];
+            }
+            outSamples.clear();
+            matjson::Value msg;
+            msg["type"] = "play";
+            msg["data"] = data;
+            matjson::Value body;
+            body["room"] = room;
+            body["client"] = clientId;
+            body["msg"] = msg;
+            playSendBusy = true;
+            async::spawn(
+                web::WebRequest().bodyJSON(body).post(this->baseUrl() + "/send"),
+                [this](web::WebResponse) { playSendBusy = false; }
+            );
+        }
+    }
+
+    // ---------- someone else's playtest -> me ----------
+    void ingestPlay(std::string const& cid, std::string const& data) {
+        auto& g = ghosts[cid];
+        for (auto const& str : splitChar(data, '|')) {
+            auto comma = str.find(',');
+            if (str.empty() || comma == std::string::npos) continue;
+            Sample sm;
+            sm.t = std::strtod(str.c_str(), nullptr);
+            auto players = splitChar(str.substr(comma + 1), '~');
+            if (players.empty()) continue;
+            if (!parsePlayer(players[0], sm.mode, sm.x, sm.y, sm.rot, sm.flags, sm.scale, sm.anim)) continue;
+            if (players.size() > 1) {
+                sm.hasP2 = parsePlayer(players[1], sm.mode2, sm.x2, sm.y2, sm.rot2, sm.flags2, sm.scale2, sm.anim2);
+            }
+            if (!g.q.empty() && sm.t <= g.q.back().t) continue;
+            g.q.push_back(std::move(sm));
+        }
+        while (g.q.size() > 500) g.q.pop_front();
+        g.lastArrival = nowMs();
+    }
+
+    void pollPlay() {
+        if (!active || playPollBusy || playSeq < 0) return;
+        bool any = false;
+        for (auto const& [c, pr] : peers) {
+            if (pr.playing) any = true;
+        }
+        if (!any) return;
+        playPollBusy = true;
+        auto url = fmt::format("{}/play?room={}&client={}&since={}", baseUrl(), room, clientId, playSeq);
+        async::spawn(web::WebRequest().get(url), [this](web::WebResponse res) {
+            playPollBusy = false;
+            if (!active || !res.ok()) return;
+            auto json = res.json();
+            if (json.isErr()) return;
+            auto value = json.unwrap();
+            auto arr = value["play"];
+            if (arr.isArray()) {
+                for (size_t i = 0; i < arr.size(); i++) {
+                    this->ingestPlay(
+                        arr[i]["client"].asString().unwrapOr(""), arr[i]["data"].asString().unwrapOr("")
+                    );
+                }
+            }
+            playSeq = (int64_t)value["seq"].asInt().unwrapOr(playSeq);
+        });
+    }
+
+    // show one remote player with the right icon, rotation and animation
+    void showGhostPlayer(
+        Ref<SimplePlayer>& sp, int& curMode, std::string& curAnim, Peer const& pr, CCNode* layer,
+        int mode, float x, float y, float rot, int flags, float scale, std::string const& anim
+    ) {
+        if (mode < 0 || mode > 7) mode = 0;
+        int iconId = pr.modeIcons[mode];
+        if (!sp) {
+            sp = SimplePlayer::create(iconId);
+            sp->setCascadeOpacityEnabled(true);
+            layer->addChild(sp, 9998);
+            curMode = -1;
+        }
+        if (curMode != mode) { // the mode changes exactly when the player's own mode changes
+            sp->updatePlayerFrame(iconId, (IconType)mode);
+            sp->setColor(pr.c1);
+            sp->setSecondColor(pr.c2);
+            sp->setOpacity(204);
+            curMode = mode;
+            curAnim.clear();
+        }
+        if ((mode == 5 || mode == 6) && anim != "-" && anim != curAnim) {
+            GJRobotSprite* spr = mode == 5 ? sp->m_robotSprite : sp->m_spiderSprite;
+            if (spr) spr->tweenToAnimation(anim, 0.1f);
+            curAnim = anim;
+        }
+        bool flip = (flags & 1) && (mode == 1 || mode == 3 || mode == 5 || mode == 6 || mode == 7);
+        sp->setScaleX(0.9f * scale);
+        sp->setScaleY(0.9f * scale * (flip ? -1.f : 1.f));
+        sp->setPosition(ccp(x, y));
+        sp->setRotation(rot);
+        sp->setVisible(true);
+    }
+
+    // runs every frame: smooth, slightly delayed playback of what the other person's player did
+    void updateGhosts() {
+        auto editor = LevelEditorLayer::get();
+        if (!active || !editor || !editor->m_objectLayer) return;
+        auto layer = editor->m_objectLayer;
+        double now = nowMs();
+
+        for (auto it = ghosts.begin(); it != ghosts.end();) {
+            auto& g = it->second;
+            auto pit = peers.find(it->first);
+            bool stale = pit == peers.end() || g.q.empty() || now - g.lastArrival > 1500.0;
+            if (stale) {
+                if (g.p1) g.p1->setVisible(false);
+                if (g.p2) g.p2->setVisible(false);
+                if (g.label) g.label->setVisible(false);
+                g.q.clear();
+                g.synced = false;
+                if (pit == peers.end()) {
+                    if (g.p1) g.p1->removeFromParent();
+                    if (g.p2) g.p2->removeFromParent();
+                    if (g.label) g.label->removeFromParent();
+                    it = ghosts.erase(it);
+                    continue;
+                }
+                ++it;
+                continue;
+            }
+
+            // clock: play things back about 250 ms behind the newest data
+            double target = g.q.back().t - 250.0;
+            if (!g.synced) {
+                g.offset = now - target;
+                g.synced = true;
+            }
+            else g.offset += ((now - target) - g.offset) * 0.02;
+            double rt = now - g.offset;
+
+            while (g.q.size() >= 3 && g.q[1].t <= rt) g.q.pop_front();
+            auto const& a = g.q[0];
+            Sample const* b = g.q.size() > 1 ? &g.q[1] : nullptr;
+            float u = 0.f;
+            if (b && b->t > a.t) u = (float)std::min(1.0, std::max(0.0, (rt - a.t) / (b->t - a.t)));
+
+            auto lerpAngle = [](float from, float to, float k) {
+                float d = to - from;
+                while (d > 180.f) d -= 360.f;
+                while (d < -180.f) d += 360.f;
+                return from + d * k;
+            };
+            // do not glide across a big jump (respawn, teleport)
+            bool jump = b && (std::fabs(b->x - a.x) > 250.f || std::fabs(b->y - a.y) > 250.f);
+            float k = jump ? 0.f : u;
+            float x = b ? a.x + (b->x - a.x) * k : a.x;
+            float y = b ? a.y + (b->y - a.y) * k : a.y;
+            float r = b ? lerpAngle(a.rot, b->rot, k) : a.rot;
+
+            this->showGhostPlayer(g.p1, g.mode1, g.anim1, pit->second, layer, a.mode, x, y, r, a.flags, a.scale, a.anim);
+
+            if (a.hasP2) {
+                float x2 = a.x2, y2 = a.y2, r2 = a.rot2;
+                if (b && b->hasP2 && !jump) {
+                    x2 = a.x2 + (b->x2 - a.x2) * k;
+                    y2 = a.y2 + (b->y2 - a.y2) * k;
+                    r2 = lerpAngle(a.rot2, b->rot2, k);
+                }
+                this->showGhostPlayer(g.p2, g.mode2, g.anim2, pit->second, layer, a.mode2, x2, y2, r2, a.flags2, a.scale2, a.anim2);
+            }
+            else if (g.p2) {
+                g.p2->setVisible(false);
+            }
+
+            // name above the player
+            if (!g.label) {
+                g.label = CCLabelBMFont::create(pit->second.name.c_str(), "bigFont.fnt");
+                g.label->setScale(0.3f);
+                layer->addChild(g.label, 9999);
+            }
+            g.label->setVisible(true);
+            g.label->setString(pit->second.name.c_str());
+            g.label->setPosition(ccp(x, y + 28.f));
+            ++it;
+        }
+    }
+
     // After undo/redo: compare the whole editor with what we know and send the differences
     void reconcile() {
         auto editor = LevelEditorLayer::get();
@@ -873,6 +1219,7 @@ public:
         if (auto ed = LevelEditorLayer::get()) {
             if ((int)ed->m_playbackMode != 0) { // preview running: colors/objects move by themselves
                 baselineSettings = true;
+                this->checkPresence(); // still tell the others that I am playing
                 return;
             }
             if (baselineSettings) {
@@ -960,7 +1307,12 @@ public:
             Notification::create("Friend: " + text, NotificationIcon::Info)->show();
         }
         else if (type == "settings" && editor) {
-            this->applySettings(editor, msg);
+            if (settingsPopupOpen()) { // apply it right after the popup is closed
+                pendingSettings = msg;
+                hasPendingSettings = true;
+            } else {
+                this->applySettings(editor, msg);
+            }
         }
         else if (type == "add" && editor) {
             auto ids = splitIds(msg["ids"].asString().unwrapOr(""));
@@ -1082,6 +1434,8 @@ public:
             ret->schedule(schedule_selector(CollabPoller::tick), 0.4f);
             ret->schedule(schedule_selector(CollabPoller::editTick), 0.3f);
             ret->schedule(schedule_selector(CollabPoller::hudTick), 0.05f);
+            ret->schedule(schedule_selector(CollabPoller::playTick), 0.1f);
+            ret->scheduleUpdate();
             return ret;
         }
         delete ret;
@@ -1098,6 +1452,17 @@ public:
 
     void hudTick(float) {
         CollabClient::get().updateHud();
+    }
+
+    void playTick(float) {
+        CollabClient::get().pollPlay();
+    }
+
+    // every frame: send my playtest, show theirs
+    void update(float) override {
+        auto& c = CollabClient::get();
+        c.samplePlayers();
+        c.updateGhosts();
     }
 
     // Going to a playtest only pauses this node, the session continues afterwards.
