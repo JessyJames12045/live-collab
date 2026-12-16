@@ -2488,7 +2488,7 @@ class $modify(CollabBrowser, LevelBrowserLayer) {
             auto text = ButtonSprite::create("Join Collab");
             text->setScale(0.55f);
             spr = text;
-            at = {75.f, 28.f};
+            at = ccp(75.f, 28.f);
         }
         auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(CollabBrowser::onJoinCollab));
         btn->setPosition(at);
