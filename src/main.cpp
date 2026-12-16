@@ -16,6 +16,7 @@
 #include <unordered_set>
 #include <cmath>
 #include <chrono>
+#include "join_icon.hpp"
 #include <Geode/modify/LevelBrowserLayer.hpp>
 #include <algorithm>
 #include <cstring>
@@ -92,6 +93,43 @@ static ccColor4F peerColor(std::string const& id) {
         {1.f, 0.85f, 0.2f, 1.f}, {0.85f, 0.45f, 1.f, 1.f}, {1.f, 0.6f, 0.2f, 1.f}
     };
     return palette[std::hash<std::string>{}(id) % 6];
+}
+
+static std::vector<unsigned char> decodeBase64(std::string const& in) {
+    std::vector<unsigned char> out;
+    int val = 0, bits = -8;
+    for (unsigned char c : in) {
+        int d;
+        if (c >= 'A' && c <= 'Z') d = c - 'A';
+        else if (c >= 'a' && c <= 'z') d = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') d = c - '0' + 52;
+        else if (c == '+') d = 62;
+        else if (c == '/') d = 63;
+        else continue;
+        val = (val << 6) + d;
+        bits += 6;
+        if (bits >= 0) {
+            out.push_back((unsigned char)((val >> bits) & 0xFF));
+            bits -= 8;
+        }
+    }
+    return out;
+}
+
+// The Join Collab picture comes from inside the mod, so it can never be "missing".
+static CCSprite* makeJoinIcon() {
+    static CCTexture2D* tex = nullptr;
+    if (!tex) {
+        auto bytes = decodeBase64(JOIN_ICON_B64);
+        auto img = new CCImage();
+        if (img->initWithImageData(bytes.data(), (int)bytes.size())) {
+            auto t = new CCTexture2D();
+            if (t->initWithImage(img)) tex = t; // kept for the whole game session
+            else t->release();
+        }
+        img->release();
+    }
+    return tex ? CCSprite::createWithTexture(tex) : nullptr;
 }
 
 // the code a friend typed in "My Levels"; the editor joins it as soon as it opens
@@ -2479,8 +2517,8 @@ class $modify(CollabBrowser, LevelBrowserLayer) {
         auto win = CCDirector::get()->getWinSize();
         auto menu = CCMenu::create();
         menu->setPosition({0.f, 0.f});
-        CCNode* spr = CCSprite::create("join-collab.png"_spr);
-        CCPoint at = {27.f, win.height * 0.49f}; // left side, above the two round buttons
+        CCNode* spr = makeJoinIcon();
+        CCPoint at = {27.f, win.height * 0.685f}; // left side, under the search button
         if (spr && spr->getContentWidth() > 1.f) {
             spr->setScale(34.f / spr->getContentWidth());
         }
