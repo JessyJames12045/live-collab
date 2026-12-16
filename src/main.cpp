@@ -271,6 +271,8 @@ static std::string settingsSnapshot(LevelEditorLayer* ed) {
 // ---------------------------------------------------------------
 // Download-song flow (asks, shows a loading screen, then complete / failed + retry)
 void askDownloadSong(int sid, std::string name, std::string artist);
+// Twitch-style live feed (chat, joins, leaves, playtests). Returns false if the feed is not on screen.
+bool feedPush(std::string const& name, ccColor3B nameColor, std::string const& text, ccColor3B textColor);
 
 class CollabClient {
 public:
@@ -467,6 +469,13 @@ public:
     std::string lastPresenceKey;
     int session = 0;
 
+    // ---- who is here / leaving
+    bool isHost = false;        // I made the room with "New room"
+    bool kickShown = false;
+    bool historyMode = false;   // true while old messages (from before I joined) are replayed
+    bool firstPollDone = false;
+    void hostLeft(std::string const& name);
+
     // ---- joining a level with a code
     bool autoSendLevel = false; // host: send the whole level as soon as the room is open
     bool joining = false, joinGotFirst = false, joinConnected = false, joinSettingsDone = false;
@@ -541,6 +550,22 @@ public:
     void start(std::string const& code);
 
     void stop() {
+        if (active && !room.empty()) {
+            matjson::Value bye;
+            bye["type"] = "leave";
+            bye["cid"] = clientId;
+            bye["name"] = myName();
+            bye["host"] = isHost;
+            bye["reason"] = isHost ? "The host left the editor." : "left the editor";
+            matjson::Value body;
+            body["room"] = room;
+            body["client"] = clientId;
+            body["msg"] = bye;
+            async::spawn(
+                web::WebRequest().bodyJSON(body).post(this->baseUrl() + "/send"),
+                [](web::WebResponse) {}
+            );
+        }
         active = false;
         busy = false;
         byId.clear();
@@ -622,6 +647,8 @@ public:
                 }
             }
 
+            bool history = !firstPollDone; // the first answer is the old history of the room
+            historyMode = history;
             auto msgs = value["msgs"];
             if (msgs.isArray()) {
                 for (size_t i = 0; i < msgs.size(); i++) {
@@ -629,6 +656,8 @@ public:
                     else this->onMessage(msgs[i]["msg"]);
                 }
             }
+            historyMode = false;
+            firstPollDone = true;
             if (joining) joinGotFirst = true;
             lastSeq = value["seq"].asInt().unwrapOr(lastSeq);
 
@@ -667,6 +696,26 @@ public:
                     np[cid] = std::move(pr);
                 }
             }
+            // live notices: joined / left / playtest
+            if (!history) {
+                for (auto const& [cid, pr] : np) {
+                    auto old = peers.find(cid);
+                    if (old == peers.end()) {
+                        feedPush("", {255, 255, 255}, pr.name + " joined the editor", {120, 255, 140});
+                    }
+                    else if (pr.playing && !old->second.playing) {
+                        feedPush("", {255, 255, 255}, pr.name + " started a playtest", {110, 220, 255});
+                    }
+                    else if (!pr.playing && old->second.playing) {
+                        feedPush("", {255, 255, 255}, pr.name + " ended the playtest", {170, 190, 210});
+                    }
+                }
+                for (auto const& [cid, pr] : peers) {
+                    if (!np.contains(cid)) {
+                        feedPush("", {255, 255, 255}, pr.name + " left the editor", {255, 170, 80});
+                    }
+                }
+            }
             peers = std::move(np);
             bool anyPlaying = false;
             for (auto const& [c, pr] : peers) {
@@ -680,6 +729,28 @@ public:
 
     void sendMsg(matjson::Value const& msg) {
         if (!active) return;
+
+        // Placing/deleting/editing many things quickly: while a message is on its way,
+        // the waiting ones of the same kind are merged into ONE message, so the
+        // other phone never falls behind.
+        auto type = msg["type"].asString().unwrapOr("");
+        if (type == "add" || type == "del" || type == "upd") {
+            size_t firstFree = sending ? 1 : 0; // the first one is already being sent
+            if (outbox.size() > firstFree) {
+                auto& last = outbox.back()["msg"];
+                auto oldIds = last["ids"].asString().unwrapOr("");
+                auto newIds = msg["ids"].asString().unwrapOr("");
+                if (last["type"].asString().unwrapOr("") == type && !oldIds.empty() && !newIds.empty() &&
+                    splitIds(oldIds).size() + splitIds(newIds).size() <= 250) {
+                    last["ids"] = oldIds + "," + newIds;
+                    if (type != "del") {
+                        last["data"] = last["data"].asString().unwrapOr("") + msg["data"].asString().unwrapOr("");
+                    }
+                    return;
+                }
+            }
+        }
+
         matjson::Value body;
         body["room"] = room;
         body["client"] = clientId;
@@ -1795,7 +1866,9 @@ public:
                 auto data = m["data"].asString().unwrapOr("");
                 joinObjDone += (int)std::count(data.begin(), data.end(), ';');
             }
+            historyMode = true; // these are the old messages of the room
             this->onMessage(m);
+            historyMode = false;
             return;
         }
         if (++joinIdle > 30) this->finishJoin(); // nothing new for about half a second: done
@@ -1846,6 +1919,16 @@ public:
                 if (n > seenBy[who]) seenBy[who] = n;
             }
             this->onSeenChanged();
+        }
+        else if (type == "leave") {
+            auto cid = msg["cid"].asString().unwrapOr("");
+            auto name = msg["name"].asString().unwrapOr("Friend");
+            bool host = msg["host"].asBool().unwrapOr(false);
+            if (!cid.empty() && cid != clientId) peers.erase(cid); // their icon and screen disappear right away
+            if (!historyMode && cid != clientId) {
+                if (host && !isHost) this->hostLeft(name);
+                else feedPush("", {255, 255, 255}, name + " left the editor", {255, 170, 80});
+            }
         }
         else if (type == "ping") {
             auto text = msg["text"].asString().unwrapOr("hello");
@@ -2066,6 +2149,123 @@ public:
     }
 };
 
+// ---------------------------------------------------------------
+// Twitch-style feed under the slider: new lines pop in at the bottom, older ones slide up,
+// and every line fades away after a few seconds.
+// ---------------------------------------------------------------
+class ChatFeed : public CCNode {
+    struct Line {
+        Ref<CCNodeRGBA> node;
+        float age = 0.f;
+    };
+    std::vector<Line> m_lines;
+    float m_left = 0.f, m_bottom = 0.f, m_width = 0.f;
+    static constexpr float kLineH = 11.5f;
+    static constexpr size_t kMaxLines = 3;
+
+public:
+    inline static ChatFeed* s_current = nullptr;
+
+    static ChatFeed* create() {
+        auto ret = new ChatFeed();
+        if (ret->init()) {
+            ret->autorelease();
+            return ret;
+        }
+        delete ret;
+        return nullptr;
+    }
+
+    bool init() override {
+        if (!CCNode::init()) return false;
+        auto win = CCDirector::get()->getWinSize();
+        m_left = win.width * 0.405f;   // the area under the slider
+        m_width = win.width * 0.225f;
+        m_bottom = win.height - 66.f;
+        s_current = this;
+        this->scheduleUpdate();
+        return true;
+    }
+
+    ~ChatFeed() override {
+        if (s_current == this) s_current = nullptr;
+    }
+
+    static void fadeAndRemove(CCNodeRGBA* node, float time) {
+        if (!node) return;
+        node->stopAllActions();
+        node->runAction(CCSequence::create(CCFadeTo::create(time, 0), CCRemoveSelf::create(), nullptr));
+    }
+
+    void update(float dt) override {
+        for (size_t i = 0; i < m_lines.size();) {
+            m_lines[i].age += dt;
+            if (m_lines[i].age > 8.f) {
+                fadeAndRemove(m_lines[i].node, 0.4f);
+                m_lines.erase(m_lines.begin() + i);
+            }
+            else ++i;
+        }
+    }
+
+    void add(std::string const& name, ccColor3B nameColor, std::string const& text, ccColor3B textColor) {
+        auto node = CCNodeRGBA::create();
+        node->setCascadeOpacityEnabled(true);
+        node->setOpacity(0);
+
+        float x = 3.f;
+        if (!name.empty()) {
+            auto shown = name.size() > 12 ? name.substr(0, 11) + "." : name;
+            auto nameLbl = CCLabelBMFont::create(shown.c_str(), "chatFont.fnt");
+            nameLbl->setAnchorPoint({0.f, 0.5f});
+            nameLbl->setScale(0.7f);
+            nameLbl->setColor(nameColor);
+            nameLbl->setPosition({x, 0.f});
+            node->addChild(nameLbl, 2);
+            x += nameLbl->getContentWidth() * 0.7f + 5.f;
+        }
+        auto t = text.size() > 60 ? text.substr(0, 57) + "..." : text;
+        auto txt = CCLabelBMFont::create(t.c_str(), "chatFont.fnt");
+        txt->setAnchorPoint({0.f, 0.5f});
+        txt->setColor(textColor);
+        txt->setScale(0.7f);
+        float space = m_width - x - 3.f;
+        if (txt->getContentWidth() * 0.7f > space && space > 20.f) txt->limitLabelWidth(space, 0.7f, 0.35f);
+        txt->setPosition({x, 0.f});
+        node->addChild(txt, 2);
+
+        float w = x + txt->getContentWidth() * txt->getScale() + 4.f;
+        auto bg = CCLayerColor::create(ccc4(0, 0, 0, 120), w, kLineH - 1.f);
+        bg->setPosition({0.f, -(kLineH - 1.f) / 2.f});
+        node->addChild(bg, 0);
+
+        node->setPosition({m_left, m_bottom - 8.f});
+        this->addChild(node);
+        m_lines.push_back({node, 0.f});
+
+        if (m_lines.size() > kMaxLines) { // too many: the oldest one leaves at the top
+            fadeAndRemove(m_lines.front().node, 0.2f);
+            m_lines.erase(m_lines.begin());
+        }
+        // everything slides up by one line, the new line fades in at the bottom
+        for (size_t i = 0; i < m_lines.size(); i++) {
+            size_t k = m_lines.size() - 1 - i;
+            auto n = m_lines[i].node;
+            n->stopActionByTag(77);
+            auto mv = CCEaseOut::create(CCMoveTo::create(0.2f, ccp(m_left, m_bottom + k * kLineH)), 2.f);
+            mv->setTag(77);
+            n->runAction(mv);
+        }
+        node->runAction(CCFadeTo::create(0.2f, 255));
+    }
+};
+
+bool feedPush(std::string const& name, ccColor3B nameColor, std::string const& text, ccColor3B textColor) {
+    if (!ChatFeed::s_current) return false;
+    ChatFeed::s_current->add(name, nameColor, text, textColor);
+    return true;
+}
+
 void CollabClient::start(std::string const& code) {
     auto scene = CCDirector::get()->getRunningScene();
     if (!scene) return;
@@ -2074,6 +2274,9 @@ void CollabClient::start(std::string const& code) {
     }
 
     ++session;
+    firstPollDone = false;
+    kickShown = false;
+    historyMode = false;
     joining = false;
     joinQueue.clear();
     room = toUpper(code);
@@ -2097,6 +2300,11 @@ void CollabClient::start(std::string const& code) {
     std::random_device rd;
     clientId = fmt::format("{:08x}", rd());
 
+    if (auto oldF = scene->getChildByID("collab-feed"_spr)) oldF->removeFromParent();
+    if (auto feed = ChatFeed::create()) {
+        feed->setID("collab-feed"_spr);
+        scene->addChild(feed, 9600);
+    }
     if (auto oldT = scene->getChildByID("collab-touch"_spr)) oldT->removeFromParent();
     if (auto tracker = TouchTracker::create()) {
         tracker->setID("collab-touch"_spr);
@@ -2271,8 +2479,24 @@ void askDownloadSong(int sid, std::string name, std::string artist) {
     );
 }
 
+void CollabClient::hostLeft(std::string const& name) {
+    if (kickShown) return;
+    kickShown = true;
+    createQuickPopup(
+        "Collab ended",
+        fmt::format("<cy>{}</c> (the host) left the editor, so the collab was closed.\nYour copy of the level will be saved.", name),
+        "OK", nullptr,
+        [](FLAlertLayer*, bool) {
+            auto editor = LevelEditorLayer::get();
+            if (!editor) return;
+            if (auto pause = EditorPauseLayer::create(editor)) pause->onSaveAndExit(nullptr); // save and leave
+        }
+    );
+}
+
 void CollabClient::startJoin(std::string const& code) {
     this->start(code);
+    isHost = false;
     joining = true;
     joinGotFirst = false;
     joinConnected = false;
@@ -2397,6 +2621,7 @@ protected:
             return;
         }
         CollabClient::get().start(code);
+        CollabClient::get().isHost = false;
         this->onClose(nullptr);
     }
 
@@ -2405,6 +2630,7 @@ protected:
         auto& c = CollabClient::get();
         c.autoSendLevel = true; // the level goes into the room as soon as it is open
         c.start(code);
+        c.isHost = true; // if I leave the editor, the others are told and the collab closes
         utils::clipboard::write(code);
         m_input->setString(code);
         this->setTitle("Room: " + code);
@@ -2518,9 +2744,9 @@ class $modify(CollabBrowser, LevelBrowserLayer) {
         auto menu = CCMenu::create();
         menu->setPosition({0.f, 0.f});
         CCNode* spr = makeJoinIcon();
-        CCPoint at = {27.f, win.height * 0.685f}; // left side, under the search button
+        CCPoint at = {win.width * 0.862f, win.height * 0.083f}; // bottom right, left of the NEW button
         if (spr && spr->getContentWidth() > 1.f) {
-            spr->setScale(34.f / spr->getContentWidth());
+            spr->setScale(38.f / spr->getContentWidth());
         }
         else { // the picture is missing: plain text button
             auto text = ButtonSprite::create("Join Collab");
@@ -3608,13 +3834,18 @@ void CollabClient::pushChat(ChatMsg m) {
         this->sendSeenIfNeeded(); // the window is open, so you are reading it
         return;
     }
+    if (historyMode) return; // old messages from before I joined: no pop-up
     if (!m.pcm.empty()) {
-        Notification::create(m.name + " sent a voice message", NotificationIcon::Info)->show();
+        if (!feedPush(m.name, m.c1, "sent a voice message", {255, 170, 220})) {
+            Notification::create(m.name + " sent a voice message", NotificationIcon::Info)->show();
+        }
         return;
     }
     auto text = m.text;
     if (text.size() > 60) text = text.substr(0, 57) + "...";
-    Notification::create(m.name + ": " + text, NotificationIcon::Info)->show();
+    if (!feedPush(m.name, m.c1, text, {255, 255, 255})) {
+        Notification::create(m.name + ": " + text, NotificationIcon::Info)->show();
+    }
 }
 
 void CollabClient::onSeenChanged() {
