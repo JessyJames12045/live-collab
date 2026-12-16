@@ -1,10 +1,12 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/EditorPauseLayer.hpp>
 #include <Geode/modify/LevelEditorLayer.hpp>
+#include <Geode/modify/EditorUI.hpp>
 #include <Geode/utils/web.hpp>
 #include <Geode/utils/async.hpp>
 #include <Geode/ui/Popup.hpp>
 #include <Geode/ui/TextInput.hpp>
+#include <Geode/ui/ScrollLayer.hpp>
 #include <Geode/ui/Notification.hpp>
 #include <random>
 #include <unordered_map>
@@ -217,6 +219,41 @@ public:
     int counter = 0;
     std::string lastSettings;
 
+    // ---- group chat
+    struct ChatMsg {
+        std::string name;
+        std::string text;
+        int icon = 1;
+        ccColor3B c1 = {255, 255, 255};
+        ccColor3B c2 = {255, 255, 255};
+        bool mine = false;
+    };
+    std::vector<ChatMsg> chatLog;
+    void pushChat(ChatMsg m); // defined after the chat window class
+
+    void sendChat(std::string const& text) {
+        if (!active || text.empty()) return;
+        auto gm = GameManager::get();
+        auto c1 = gm->colorForIdx(gm->getPlayerColor());
+        auto c2 = gm->colorForIdx(gm->getPlayerColor2());
+        ChatMsg cm;
+        cm.name = myName();
+        cm.text = text;
+        cm.icon = (int)gm->getPlayerFrame();
+        cm.c1 = c1;
+        cm.c2 = c2;
+        cm.mine = true;
+        matjson::Value m;
+        m["type"] = "chat";
+        m["name"] = cm.name;
+        m["text"] = cm.text;
+        m["icon"] = cm.icon;
+        m["r1"] = (int)c1.r; m["g1"] = (int)c1.g; m["b1"] = (int)c1.b;
+        m["r2"] = (int)c2.r; m["g2"] = (int)c2.g; m["b2"] = (int)c2.b;
+        this->sendMsg(m);
+        chatLog.push_back(std::move(cm));
+    }
+
     // messages are sent one at a time, in order
     std::deque<matjson::Value> outbox;
     bool sending = false;
@@ -327,6 +364,7 @@ public:
         outbox.clear();
         sending = false;
         peers.clear();
+        chatLog.clear();
         presenceBusy = false;
         lastPresenceKey.clear();
         if (overlay) overlay->removeFromParent();
@@ -1302,7 +1340,24 @@ public:
         auto type = msg["type"].asString().unwrapOr("");
         auto editor = LevelEditorLayer::get();
 
-        if (type == "ping") {
+        if (type == "chat") {
+            ChatMsg m;
+            m.name = msg["name"].asString().unwrapOr("Friend");
+            m.text = msg["text"].asString().unwrapOr("");
+            if (m.text.empty()) return;
+            if (m.text.size() > 400) m.text.resize(400);
+            m.icon = (int)msg["icon"].asInt().unwrapOr(1);
+            m.c1 = ccColor3B{
+                (GLubyte)msg["r1"].asInt().unwrapOr(255), (GLubyte)msg["g1"].asInt().unwrapOr(255),
+                (GLubyte)msg["b1"].asInt().unwrapOr(255)
+            };
+            m.c2 = ccColor3B{
+                (GLubyte)msg["r2"].asInt().unwrapOr(255), (GLubyte)msg["g2"].asInt().unwrapOr(255),
+                (GLubyte)msg["b2"].asInt().unwrapOr(255)
+            };
+            this->pushChat(std::move(m));
+        }
+        else if (type == "ping") {
             auto text = msg["text"].asString().unwrapOr("hello");
             Notification::create("Friend: " + text, NotificationIcon::Info)->show();
         }
@@ -1494,6 +1549,7 @@ void CollabClient::start(std::string const& code) {
     outbox.clear();
     sending = false;
     attempts = 0;
+    chatLog.clear();
     settingsTick = 0;
     lastSettings = settingsSnapshot(LevelEditorLayer::get());
     active = true;
@@ -1651,6 +1707,339 @@ public:
         }
         delete ret;
         return nullptr;
+    }
+};
+
+// ---------------------------------------------------------------
+// Chat: a button in the editor and a pop-out chat window
+// ---------------------------------------------------------------
+
+// a rounded rectangle (bottom-left corner at 0,0) wrapped in a plain node
+static CCNode* roundBox(float w, float h, float r, ccColor4F col) {
+    auto holder = CCNode::create();
+    holder->setContentSize({w, h});
+    auto d = CCDrawNode::create();
+    r = std::min(r, std::min(w, h) / 2.f);
+    std::vector<CCPoint> pts;
+    auto arc = [&](float cx, float cy, float startDeg) {
+        for (int i = 0; i <= 8; i++) {
+            float a = (startDeg + 90.f * i / 8.f) * 3.14159265f / 180.f;
+            pts.push_back(CCPoint(cx + std::cos(a) * r, cy + std::sin(a) * r));
+        }
+    };
+    arc(w - r, h - r, 0.f);
+    arc(r, h - r, 90.f);
+    arc(r, r, 180.f);
+    arc(w - r, r, 270.f);
+    d->drawPolygon(pts.data(), (unsigned int)pts.size(), col, 0.f, ccc4f(0.f, 0.f, 0.f, 0.f));
+    holder->addChild(d);
+    return holder;
+}
+
+// breaks a message into lines that fit maxW (in screen units at the given font scale)
+static std::string wrapChat(std::string const& raw, float maxW, float scale) {
+    auto measure = [&](std::string const& str) {
+        auto l = CCLabelBMFont::create(str.c_str(), "chatFont.fnt");
+        return l->getContentSize().width * scale;
+    };
+    std::string text = raw;
+    for (auto& ch : text) if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
+
+    std::string out, line;
+    for (auto w : splitChar(text, ' ')) {
+        if (w.empty()) continue;
+        // a single word that is wider than the bubble gets cut up
+        while (w.size() > 1 && measure(w) > maxW) {
+            size_t n = w.size();
+            while (n > 1 && measure(w.substr(0, n)) > maxW) n--;
+            while (n > 1 && (static_cast<unsigned char>(w[n]) & 0xC0) == 0x80) n--; // keep UTF-8 whole
+            if (!line.empty()) { out += line + "\n"; line.clear(); }
+            out += w.substr(0, n) + "\n";
+            w = w.substr(n);
+        }
+        auto cand = line.empty() ? w : line + " " + w;
+        if (!line.empty() && measure(cand) > maxW) {
+            out += line + "\n";
+            line = w;
+        } else {
+            line = cand;
+        }
+    }
+    out += line;
+    return out;
+}
+
+class ChatPopup : public Popup {
+protected:
+    inline static ChatPopup* s_open = nullptr;
+
+    TextInput* m_input = nullptr;
+    ScrollLayer* m_scroll = nullptr;
+    CCLabelBMFont* m_empty = nullptr;
+    bool m_closing = false;
+    float m_listW = 0.f, m_listH = 0.f;
+
+    bool init() {
+        auto win = CCDirector::get()->getWinSize();
+        float W = win.width - 96.f;
+        float H = win.height - 24.f;
+        if (!Popup::init(W, H)) return false;
+
+        m_noElasticity = true; // we do our own pop animation
+        if (m_bgSprite) m_bgSprite->setVisible(false);
+        if (m_closeBtn) m_closeBtn->setVisible(false);
+
+        // white panel
+        auto panel = CCLayerColor::create(ccColor4B{255, 255, 255, 255}, W, H);
+        m_mainLayer->addChild(panel, -10);
+
+        // title: "<level name> Group Chat"
+        std::string title = "Group Chat";
+        if (auto ed = LevelEditorLayer::get()) {
+            if (ed->m_level) {
+                std::string n = std::string(ed->m_level->m_levelName);
+                if (!n.empty()) title = n + " Group Chat";
+            }
+        }
+        auto titleLbl = CCLabelBMFont::create(title.c_str(), "chatFont.fnt");
+        titleLbl->setColor({0, 0, 0});
+        titleLbl->setAnchorPoint({0.f, 0.5f});
+        titleLbl->limitLabelWidth(W - 30.f, 0.9f, 0.3f);
+        titleLbl->setPosition({14.f, H - 18.f});
+        m_mainLayer->addChild(titleLbl);
+
+        // thin line + soft shadow under the title bar
+        auto line = CCLayerColor::create(ccColor4B{225, 225, 225, 255}, W, 1.f);
+        line->setPosition({0.f, H - 36.f});
+        m_mainLayer->addChild(line, 2);
+        auto shadow = CCLayerGradient::create(ccColor4B{0, 0, 0, 45}, ccColor4B{0, 0, 0, 0});
+        shadow->setContentSize({W, 7.f});
+        shadow->setPosition({0.f, H - 36.f - 7.f});
+        m_mainLayer->addChild(shadow, 2);
+
+        // message list
+        m_listW = W - 16.f;
+        m_listH = H - 36.f - 56.f;
+        m_scroll = ScrollLayer::create({m_listW, m_listH});
+        m_scroll->setAnchorPoint({0.f, 0.f});
+        m_scroll->setPosition({8.f, 56.f});
+        m_scroll->m_contentLayer->setLayout(
+            ColumnLayout::create()
+                ->setAxisReverse(true)
+                ->setAxisAlignment(AxisAlignment::End)
+                ->setAutoGrowAxis(m_listH)
+                ->setGap(3.f)
+                ->setAutoScale(false)
+        );
+        m_mainLayer->addChild(m_scroll);
+
+        m_empty = CCLabelBMFont::create("No messages yet. Say hi!", "chatFont.fnt");
+        m_empty->setColor({160, 160, 160});
+        m_empty->setScale(0.7f);
+        m_empty->setPosition({W / 2.f, H / 2.f});
+        m_mainLayer->addChild(m_empty);
+
+        // message box + send button
+        float rowY = 28.f;
+        float inputW = W - 16.f - 62.f;
+        m_input = TextInput::create(inputW, "Message", "chatFont.fnt");
+        m_input->setMaxCharCount(200);
+        m_mainLayer->addChildAtPosition(m_input, Anchor::BottomLeft, {8.f + inputW / 2.f, rowY});
+
+        auto sendSpr = ButtonSprite::create("Send", "goldFont.fnt", "GJ_button_02.png", 0.8f);
+        sendSpr->setScale(0.75f);
+        auto sendBtn = CCMenuItemSpriteExtra::create(sendSpr, this, menu_selector(ChatPopup::onSend));
+        m_buttonMenu->addChildAtPosition(sendBtn, Anchor::BottomLeft, {W - 8.f - 28.f, rowY});
+
+        // tall exit button on the right
+        auto pill = roundBox(34.f, H, 17.f, ccc4f(1.f, 1.f, 1.f, 1.f));
+        auto x = CCLabelBMFont::create("X", "bigFont.fnt");
+        x->setColor({0, 0, 0});
+        x->setScale(0.7f);
+        x->setPosition({17.f, H / 2.f});
+        pill->addChild(x);
+        auto exitBtn = CCMenuItemSpriteExtra::create(pill, this, menu_selector(ChatPopup::onExit));
+        m_buttonMenu->addChildAtPosition(exitBtn, Anchor::Right, {23.f, 0.f});
+
+        // everything that was said before the window opened
+        for (auto const& m : CollabClient::get().chatLog) this->addMessage(m);
+
+        handleTouchPriority(this);
+        s_open = this;
+        return true;
+    }
+
+    CCNode* makeRow(CollabClient::ChatMsg const& m) {
+        const float s = 0.58f, padX = 9.f, padY = 6.f;
+        auto wrapped = wrapChat(m.text, m_listW * 0.55f, s);
+        auto lbl = CCLabelBMFont::create(wrapped.c_str(), "chatFont.fnt");
+        lbl->setScale(s);
+        lbl->setColor(m.mine ? ccColor3B{255, 255, 255} : ccColor3B{0, 0, 0});
+        float tw = lbl->getContentSize().width * s;
+        float th = lbl->getContentSize().height * s;
+        float bw = tw + padX * 2.f;
+        float bh = th + padY * 2.f;
+        float nameH = m.mine ? 0.f : 12.f;
+        float rowH = bh + nameH + 4.f;
+
+        auto row = CCNode::create();
+        row->setContentSize({m_listW, rowH});
+
+        float bx = m.mine ? m_listW - bw - 6.f : 38.f;
+        auto bubble = roundBox(
+            bw, bh, 11.f,
+            m.mine ? ccc4f(0.12f, 0.55f, 1.f, 1.f) : ccc4f(0.93f, 0.93f, 0.93f, 1.f)
+        );
+        bubble->setPosition({bx, 2.f});
+        row->addChild(bubble);
+        lbl->setPosition({bx + bw / 2.f, 2.f + bh / 2.f});
+        row->addChild(lbl);
+
+        if (!m.mine) {
+            auto name = CCLabelBMFont::create(m.name.c_str(), "chatFont.fnt");
+            name->setScale(0.5f);
+            name->setColor({110, 110, 110});
+            name->setAnchorPoint({0.f, 0.5f});
+            name->setPosition({bx + 2.f, 2.f + bh + 7.f});
+            row->addChild(name);
+
+            auto sp = SimplePlayer::create(m.icon);
+            sp->setColor(m.c1);
+            sp->setSecondColor(m.c2);
+            sp->setScale(0.62f);
+            sp->setPosition({19.f, rowH - 17.f});
+            row->addChild(sp);
+        }
+        return row;
+    }
+
+    void onSend(CCObject*) {
+        auto text = m_input->getString();
+        while (!text.empty() && text.back() == ' ') text.pop_back();
+        size_t start = 0;
+        while (start < text.size() && text[start] == ' ') start++;
+        text = text.substr(start);
+        if (text.empty()) return;
+
+        auto& c = CollabClient::get();
+        if (!c.active) {
+            Notification::create("Not connected to a room", NotificationIcon::Error)->show();
+            return;
+        }
+        c.sendChat(text);
+        m_input->setString("");
+        if (!c.chatLog.empty()) this->addMessage(c.chatLog.back());
+    }
+
+    void onExit(CCObject*) {
+        this->onClose(nullptr);
+    }
+
+    void finishClose() {
+        Popup::onClose(nullptr);
+    }
+
+public:
+    static ChatPopup* current() { return s_open; }
+
+    ~ChatPopup() {
+        if (s_open == this) s_open = nullptr;
+    }
+
+    static ChatPopup* create() {
+        auto ret = new ChatPopup();
+        if (ret->init()) {
+            ret->autorelease();
+            return ret;
+        }
+        delete ret;
+        return nullptr;
+    }
+
+    void addMessage(CollabClient::ChatMsg const& m) {
+        auto cl = m_scroll->m_contentLayer;
+        bool atBottom = cl->getPositionY() > -30.f;
+        cl->addChild(this->makeRow(m));
+        cl->updateLayout();
+        if (atBottom || m.mine) cl->setPositionY(0.f);
+        if (m_empty) m_empty->setVisible(false);
+    }
+
+    // opening: the window pops out
+    void popOut() {
+        m_mainLayer->setScale(0.3f);
+        m_mainLayer->runAction(CCEaseBackOut::create(CCScaleTo::create(0.25f, 1.f)));
+    }
+
+    // closing: the window pops back in
+    void onClose(CCObject*) {
+        if (m_closing) return;
+        m_closing = true;
+        if (m_input) m_input->defocus();
+        this->runAction(CCFadeTo::create(0.2f, 0));
+        m_mainLayer->runAction(CCSequence::create(
+            CCEaseBackIn::create(CCScaleTo::create(0.2f, 0.01f)),
+            CCCallFunc::create(this, callfunc_selector(ChatPopup::finishClose)),
+            nullptr
+        ));
+    }
+};
+
+void CollabClient::pushChat(ChatMsg m) {
+    chatLog.push_back(m);
+    if (m.mine) return;
+    if (auto popup = ChatPopup::current()) {
+        popup->addMessage(m);
+        return;
+    }
+    auto text = m.text;
+    if (text.size() > 60) text = text.substr(0, 57) + "...";
+    Notification::create(m.name + ": " + text, NotificationIcon::Info)->show();
+}
+
+// the chat button in the top bar of the editor
+class $modify(CollabEditorUI, EditorUI) {
+    bool init(LevelEditorLayer* editor) {
+        if (!EditorUI::init(editor)) return false;
+
+        CCNode* look = CCSprite::create("chat-icon.png"_spr);
+        if (!look) {
+            auto fallback = ButtonSprite::create("Chat");
+            fallback->setScale(0.5f);
+            look = fallback;
+        }
+        auto btn = CCMenuItemSpriteExtra::create(look, this, menu_selector(CollabEditorUI::onChatButton));
+        btn->setID("chat-button"_spr);
+
+        // left of the position slider at the top
+        auto win = CCDirector::get()->getWinSize();
+        CCPoint pos = {win.width / 2.f - 108.f, win.height - 24.f};
+        if (auto slider = this->getChildByType<Slider>(0)) {
+            pos = slider->getPosition() + CCPoint(-108.f, 0.f);
+        }
+        pos.x += (float)Mod::get()->getSettingValue<int64_t>("chat-button-x");
+        pos.y += (float)Mod::get()->getSettingValue<int64_t>("chat-button-y");
+
+        auto menu = CCMenu::create();
+        menu->setPosition({0.f, 0.f});
+        btn->setPosition(pos);
+        menu->addChild(btn);
+        this->addChild(menu, 50);
+        return true;
+    }
+
+    void onChatButton(CCObject*) {
+        if (ChatPopup::current()) return;
+        if (!CollabClient::get().active) {
+            FLAlertLayer::create(
+                "Chat", "Connect to a room first.\nOpen the pause menu and press <cy>Collab</c>.", "OK"
+            )->show();
+            return;
+        }
+        if (auto popup = ChatPopup::create()) {
+            popup->show();
+            popup->popOut();
+        }
     }
 };
 
