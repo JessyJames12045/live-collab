@@ -2,6 +2,7 @@
 const http = require("http");
 
 const port = process.env.PORT || 8080;
+const MAX_VOICE = 6;            // voice messages whose audio is kept per room
 const MAX_LOG = 5000;            // messages kept per room
 const ROOM_TTL = 2 * 60 * 60e3;  // delete rooms idle for 2 hours
 
@@ -89,7 +90,17 @@ const server = http.createServer((req, res) => {
         return send(res, 200, { ok: true });
       }
       room.seq += 1;
-      room.log.push({ seq: room.seq, client: data.client, msg: data.msg });
+      const entry = { seq: room.seq, client: data.client, msg: data.msg };
+      room.log.push(entry);
+      // voice messages are big: only keep the audio of the latest few per room
+      if (data.msg && data.msg.type === "chat" && data.msg.audio) {
+        if (!room.voice) room.voice = [];
+        room.voice.push(entry);
+        while (room.voice.length > MAX_VOICE) {
+          const old = room.voice.shift();
+          if (old.msg) old.msg.audio = "";
+        }
+      }
       if (room.log.length > MAX_LOG) room.log.splice(0, room.log.length - MAX_LOG);
       send(res, 200, { ok: true, seq: room.seq });
     });
