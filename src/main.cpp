@@ -231,6 +231,9 @@ static std::string settingsSnapshot(LevelEditorLayer* ed) {
 // ---------------------------------------------------------------
 // CollabClient: relay server over HTTP polling + object syncing
 // ---------------------------------------------------------------
+// Download-song flow (asks, shows a loading screen, then complete / failed + retry)
+void askDownloadSong(int sid, std::string name, std::string artist);
+
 class CollabClient {
 public:
     static CollabClient& get() {
@@ -1728,12 +1731,7 @@ public:
             int sid = joinSong;
             std::string name = joinSongName.empty() ? "Unknown title" : joinSongName;
             std::string artist = joinSongArtist.empty() ? "" : "\nby " + joinSongArtist;
-            createQuickPopup(
-                "Download song?", fmt::format("<cy>{}</c>{}\nSong ID: <cg>{}</c>", name, artist, sid), "No", "Yes",
-                [sid](FLAlertLayer*, bool yes) {
-                    if (yes) MusicDownloadManager::sharedState()->downloadSong(sid);
-                }
-            );
+            askDownloadSong(sid, joinSongName.empty() ? "Unknown title" : joinSongName, joinSongArtist);
         }
     }
 
@@ -2145,6 +2143,96 @@ public:
     }
 };
 
+// ---------------------------------------------------------------
+// Song download: wait screen -> "complete" + Continue, or "failed, retry?" No / Yes
+// ---------------------------------------------------------------
+class SongDownloadScreen : public CCLayerColor {
+    int m_id = 0;
+    std::string m_name;
+    float m_elapsed = 0.f;
+    CCLabelBMFont* m_status = nullptr;
+
+public:
+    static void begin(int sid, std::string const& name) {
+        auto scene = CCDirector::get()->getRunningScene();
+        if (!scene) return;
+        auto ret = new SongDownloadScreen();
+        if (ret->init(sid, name)) {
+            ret->autorelease();
+            scene->addChild(ret, 100001);
+        }
+        else delete ret;
+    }
+
+    bool init(int sid, std::string const& name) {
+        if (!CCLayerColor::initWithColor(ccc4(0, 0, 0, 215))) return false;
+        m_id = sid;
+        m_name = name;
+        auto win = CCDirector::get()->getWinSize();
+        auto title = CCLabelBMFont::create("Downloading song...", "goldFont.fnt");
+        title->setScale(0.9f);
+        title->setPosition({win.width / 2, win.height / 2 + 60.f});
+        this->addChild(title);
+        auto nameLabel = CCLabelBMFont::create(name.c_str(), "bigFont.fnt");
+        nameLabel->limitLabelWidth(win.width - 80.f, 0.55f, 0.2f);
+        nameLabel->setPosition({win.width / 2, win.height / 2 + 20.f});
+        this->addChild(nameLabel);
+        auto idLabel = CCLabelBMFont::create(fmt::format("Song ID: {}", sid).c_str(), "chatFont.fnt");
+        idLabel->setPosition({win.width / 2, win.height / 2 - 5.f});
+        this->addChild(idLabel);
+        m_status = CCLabelBMFont::create("Please wait", "bigFont.fnt");
+        m_status->setScale(0.45f);
+        m_status->setPosition({win.width / 2, win.height / 2 - 40.f});
+        this->addChild(m_status);
+
+        this->setTouchMode(kCCTouchesOneByOne);
+        this->setTouchEnabled(true);
+        MusicDownloadManager::sharedState()->downloadSong(sid);
+        this->schedule(schedule_selector(SongDownloadScreen::tick), 0.25f);
+        return true;
+    }
+
+    void registerWithTouchDispatcher() override {
+        CCTouchDispatcher::get()->addTargetedDelegate(this, -710, true); // wait until it is finished
+    }
+    bool ccTouchBegan(CCTouch*, CCEvent*) override { return true; }
+
+    void tick(float dt) {
+        m_elapsed += dt;
+        int id = m_id;
+        std::string name = m_name;
+        if (MusicDownloadManager::sharedState()->isSongDownloaded(id)) {
+            FLAlertLayer::create(
+                "Song downloaded", fmt::format("<cg>Song download complete!</c>\n{}", name), "Continue"
+            )->show();
+            this->removeFromParent(); // last: this node may be freed now
+            return;
+        }
+        if (m_elapsed > 45.f) {
+            createQuickPopup(
+                "Download failed", "Song download failed.\nRetry?", "No", "Yes",
+                [id, name](FLAlertLayer*, bool yes) {
+                    if (yes) SongDownloadScreen::begin(id, name); // retry: back to the wait screen
+                }
+            );
+            this->removeFromParent();
+            return;
+        }
+        int dots = (int)(m_elapsed * 4.f) % 4;
+        m_status->setString((std::string("Please wait") + std::string((size_t)dots, '.')).c_str());
+    }
+};
+
+void askDownloadSong(int sid, std::string name, std::string artist) {
+    std::string by = artist.empty() ? "" : "\nby " + artist;
+    createQuickPopup(
+        "Download song?", fmt::format("<cy>{}</c>{}\nSong ID: <cg>{}</c>", name, by, sid), "No", "Yes",
+        [sid, name](FLAlertLayer*, bool yes) {
+            if (yes) SongDownloadScreen::begin(sid, name); // No: simply skip
+        }
+    );
+}
+
 void CollabClient::startJoin(std::string const& code) {
     this->start(code);
     joining = true;
@@ -2250,26 +2338,16 @@ protected:
         }
         m_mainLayer->addChildAtPosition(m_input, Anchor::Center, {0.f, 50.f});
 
-        auto connectBtn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Connect"), this, menu_selector(CollabPopup::onConnect)
-        );
-        m_buttonMenu->addChildAtPosition(connectBtn, Anchor::Center, {-55.f, 5.f});
-
-        // one click: make a code, open the room, copy the code
-        auto newBtn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("New room"), this, menu_selector(CollabPopup::onNewRoom)
-        );
-        m_buttonMenu->addChildAtPosition(newBtn, Anchor::Center, {55.f, 5.f});
-
-        auto levelBtn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Send my level"), this, menu_selector(CollabPopup::onSendLevel)
-        );
-        m_buttonMenu->addChildAtPosition(levelBtn, Anchor::Center, {-40.f, -45.f});
-
-        auto copyBtn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Copy"), this, menu_selector(CollabPopup::onCopy)
-        );
-        m_buttonMenu->addChildAtPosition(copyBtn, Anchor::Center, {85.f, -45.f});
+        auto mk = [&](char const* text, SEL_MenuHandler cb, CCPoint pos) {
+            auto spr = ButtonSprite::create(text);
+            spr->setScale(0.7f);
+            auto btn = CCMenuItemSpriteExtra::create(spr, this, cb);
+            m_buttonMenu->addChildAtPosition(btn, Anchor::Center, pos);
+        };
+        mk("Connect", menu_selector(CollabPopup::onConnect), {-62.f, 5.f});
+        mk("New room", menu_selector(CollabPopup::onNewRoom), {58.f, 5.f}); // one click: code + room + copy
+        mk("Send my level", menu_selector(CollabPopup::onSendLevel), {-48.f, -45.f});
+        mk("Copy", menu_selector(CollabPopup::onCopy), {80.f, -45.f});
 
         return true;
     }
@@ -2401,10 +2479,19 @@ class $modify(CollabBrowser, LevelBrowserLayer) {
         auto win = CCDirector::get()->getWinSize();
         auto menu = CCMenu::create();
         menu->setPosition({0.f, 0.f});
-        auto spr = ButtonSprite::create("Join Collab");
-        spr->setScale(0.55f);
+        CCNode* spr = CCSprite::create("join-collab.png"_spr);
+        CCPoint at = {27.f, win.height * 0.49f}; // left side, above the two round buttons
+        if (spr && spr->getContentWidth() > 1.f) {
+            spr->setScale(34.f / spr->getContentWidth());
+        }
+        else { // the picture is missing: plain text button
+            auto text = ButtonSprite::create("Join Collab");
+            text->setScale(0.55f);
+            spr = text;
+            at = {75.f, 28.f};
+        }
         auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(CollabBrowser::onJoinCollab));
-        btn->setPosition({75.f, 28.f});
+        btn->setPosition(at);
         btn->setID("join-collab-button"_spr);
         menu->addChild(btn);
         this->addChild(menu, 50);
@@ -3657,7 +3744,7 @@ class $modify(CollabPauseLayer, EditorPauseLayer) {
 
         auto winSize = CCDirector::get()->getWinSize();
         auto menu = CCMenu::create();
-        menu->setPosition({60.f, winSize.height - 30.f});
+        menu->setPosition({60.f, winSize.height - 58.f}); // below the length label
 
         auto spr = ButtonSprite::create("Collab");
         spr->setScale(0.6f);
