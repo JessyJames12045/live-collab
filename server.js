@@ -45,7 +45,7 @@ const server = http.createServer((req, res) => {
     if (room.presence) {
       const now = Date.now();
       for (const [c, p] of room.presence) {
-        if (now - p.ts >= 12000) room.presence.delete(c);
+        if (now - p.ts >= 8000) room.presence.delete(c);
         else if (c !== client) presence.push({ client: c, msg: p.msg });
       }
     }
@@ -75,6 +75,8 @@ const server = http.createServer((req, res) => {
       try { data = JSON.parse(body); } catch { return send(res, 400, { error: "bad json" }); }
       if (!data.room || !data.client) return send(res, 400, { error: "missing fields" });
       const room = getRoom(data.room);
+      // someone left the editor: forget their cursor/screen at once (the message itself stays in the log)
+      if (data.msg && data.msg.type === "leave" && room.presence) room.presence.delete(data.client);
       // presence is not stored in the log, only the latest one per person
       if (data.msg && data.msg.type === "presence") {
         if (!room.presence) room.presence = new Map();

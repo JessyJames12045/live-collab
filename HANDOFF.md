@@ -141,3 +141,16 @@ Added by the Claude that built the sync/ghost features (not the chat).
 - **Join Collab** is now a round icon (`resources/join-collab.png`) on the left side of My Levels (above the two round buttons). If the image is missing it falls back to the old text button.
 - **Collab popup:** buttons are scaled to 0.7 and spaced so they no longer overlap. The pause-menu **Collab** button sits lower so the level length label stays visible.
 - **Song flow** (`askDownloadSong` / `SongDownloadScreen`): "Download song?" (No = skip, Yes) -> blocking "Downloading song..." screen (polls `isSongDownloaded` every 0.25 s) -> "Song download complete!" + **Continue**; after 45 s without success -> "Song download failed. Retry?" (No = skip, Yes = wait screen again).
+
+---
+# Addendum (v0.15.2)
+- `sendMsg` merges waiting `add` / `del` / `upd` messages of the same kind into one (up to 250 ids) while another message is in flight. Fast placing no longer builds a queue of one-block messages (the friend's phone was falling behind on a slow connection).
+- The Join Collab icon is now at the bottom right of My Levels, left of the NEW button. The picture is embedded (`src/join_icon.hpp`).
+
+---
+# Addendum (v0.16.0): live feed, join/leave/playtest notices, host leaves
+
+- **`ChatFeed`** (node in the editor scene, id `collab-feed`, created in `CollabClient::start`) is a Twitch-style feed under the slider: max 3 lines, new line fades in at the bottom, older ones slide up, each fades after 8 s. `feedPush(name, nameColor, text, textColor)` is the way to add a line (returns false if the feed is not on screen). `pushChat` uses it for text and voice messages (the window being open still wins; then no pop-up).
+- **Notices** come from `poll()`: a peer appears in presence = "joined the editor", `playing` flips = "started / ended a playtest", a peer disappears = "left the editor". They are skipped for the first poll (`historyMode` / `firstPollDone`) and while `processJoin` replays old messages, so old events never pop up.
+- **Leaving:** `stop()` posts `type:"leave"` (`cid`, `name`, `host`, `reason`). Receivers erase that peer from `peers` at once (icon and screen vanish) and show "left the editor". The server also deletes that client's presence, and the presence timeout is 8 s now (was 12 s).
+- **Host leaves:** `isHost` is set by **New room** (cleared by Connect / Join). When a host's `leave` arrives at someone who is not the host, `hostLeft()` shows "Collab ended" and, on OK, runs `EditorPauseLayer::onSaveAndExit` (saves, then goes back to the menu).
