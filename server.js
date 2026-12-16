@@ -82,10 +82,10 @@ const server = http.createServer((req, res) => {
         return send(res, 200, { ok: true });
       }
       // live playtest samples: short-lived, not kept in the normal log
-      if (data.msg && data.msg.type === "play") {
+      if (data.msg && (data.msg.type === "play" || data.msg.type === "touch")) {
         room.pseq = (room.pseq || 0) + 1;
         if (!room.play) room.play = [];
-        room.play.push({ seq: room.pseq, client: data.client, data: data.msg.data });
+        room.play.push({ seq: room.pseq, client: data.client, kind: data.msg.type, data: data.msg.data });
         if (room.play.length > 400) room.play.splice(0, room.play.length - 400);
         return send(res, 200, { ok: true });
       }

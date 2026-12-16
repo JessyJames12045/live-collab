@@ -3,8 +3,8 @@
   "gd": {
     "android": "2.2091"
   },
-  "version": "v0.12.0",
-  "id": "jj12045.live-collab",
+  "version": "v0.13.0",
+  "id": "tsundere.live-collab",
   "name": "Live Collab",
   "developer": "Tsundere",
   "description": "Edit a level together with a friend using a room code.",
