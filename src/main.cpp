@@ -16,6 +16,7 @@
 #include <unordered_set>
 #include <cmath>
 #include <chrono>
+#include <Geode/modify/LevelBrowserLayer.hpp>
 #include <algorithm>
 #include <cstring>
 #include <ctime>
@@ -91,6 +92,22 @@ static ccColor4F peerColor(std::string const& id) {
         {1.f, 0.85f, 0.2f, 1.f}, {0.85f, 0.45f, 1.f, 1.f}, {1.f, 0.6f, 0.2f, 1.f}
     };
     return palette[std::hash<std::string>{}(id) % 6];
+}
+
+// the code a friend typed in "My Levels"; the editor joins it as soon as it opens
+static std::string g_pendingJoinCode;
+
+static std::string toUpper(std::string str) {
+    for (auto& c : str) c = (char)std::toupper((unsigned char)c);
+    return str;
+}
+
+static std::string makeRoomCode() {
+    static const char* alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O/1/I
+    std::random_device rd;
+    std::string code;
+    for (int i = 0; i < 6; i++) code += alphabet[rd() % 32];
+    return code;
 }
 
 static double nowMs() {
@@ -409,6 +426,14 @@ public:
     std::string lastPresenceKey;
     int session = 0;
 
+    // ---- joining a level with a code
+    bool autoSendLevel = false; // host: send the whole level as soon as the room is open
+    bool joining = false, joinGotFirst = false, joinConnected = false, joinSettingsDone = false;
+    int joinIdle = 0, joinObjTotal = 0, joinObjDone = 0, joinSong = 0;
+    std::string joinSongName, joinSongArtist;
+    std::deque<matjson::Value> joinQueue;
+    void startJoin(std::string const& code);
+
     // ---- live view of someone else's playtest
     struct Sample {
         double t = 0;
@@ -507,6 +532,8 @@ public:
             if (g.p2) g.p2->removeFromParent();
             if (g.label) g.label->removeFromParent();
         }
+        joining = false;
+        joinQueue.clear();
         ghosts.clear();
         views.clear();
         moveTargets.clear();
@@ -546,15 +573,22 @@ public:
 
             if (!announcedConnected) {
                 announcedConnected = true;
+                joinConnected = true;
                 Notification::create("Collab connected!", NotificationIcon::Success)->show();
+                if (autoSendLevel) { // the host just made a room: put the level in it
+                    autoSendLevel = false;
+                    this->sendWholeLevel();
+                }
             }
 
             auto msgs = value["msgs"];
             if (msgs.isArray()) {
                 for (size_t i = 0; i < msgs.size(); i++) {
-                    this->onMessage(msgs[i]["msg"]);
+                    if (joining) joinQueue.push_back(msgs[i]["msg"]); // applied one by one with a progress screen
+                    else this->onMessage(msgs[i]["msg"]);
                 }
             }
+            if (joining) joinGotFirst = true;
             lastSeq = value["seq"].asInt().unwrapOr(lastSeq);
 
             // who else is here, where they look and what they select
@@ -733,6 +767,15 @@ public:
             m["track"] = (int)editor->m_level->m_audioTrack;
             m["songs"] = std::string(editor->m_level->m_songIDs);
             m["sfx"] = std::string(editor->m_level->m_sfxIDs);
+            m["lname"] = std::string(editor->m_level->m_levelName);
+            m["objs"] = (int)(editor->m_objects ? editor->m_objects->count() : 0);
+            int sid = editor->m_level->m_songID;
+            if (sid > 0) {
+                if (auto si = MusicDownloadManager::sharedState()->getSongInfoObject(sid)) {
+                    m["sname"] = std::string(si->m_songName);
+                    m["sartist"] = std::string(si->m_artistName);
+                }
+            }
         }
         this->sendMsg(m);
         lastSettings = settingsSnapshot(editor);
@@ -1676,6 +1719,52 @@ public:
         }
     }
 
+    // while joining: apply the host's messages one per frame so the loading screen can show progress
+    void finishJoin() {
+        joining = false;
+        joinQueue.clear();
+        Notification::create("Joined the collab!", NotificationIcon::Success)->show();
+        if (joinSong > 0 && !MusicDownloadManager::sharedState()->isSongDownloaded(joinSong)) {
+            int sid = joinSong;
+            std::string name = joinSongName.empty() ? "Unknown title" : joinSongName;
+            std::string artist = joinSongArtist.empty() ? "" : "\nby " + joinSongArtist;
+            createQuickPopup(
+                "Download song?", fmt::format("<cy>{}</c>{}\nSong ID: <cg>{}</c>", name, artist, sid), "No", "Yes",
+                [sid](FLAlertLayer*, bool yes) {
+                    if (yes) MusicDownloadManager::sharedState()->downloadSong(sid);
+                }
+            );
+        }
+    }
+
+    void processJoin() {
+        if (!joining) return;
+        auto editor = LevelEditorLayer::get();
+        if (!editor || !joinGotFirst) return;
+        if (!joinQueue.empty()) {
+            auto m = joinQueue.front();
+            joinQueue.pop_front();
+            joinIdle = 0;
+            auto type = m["type"].asString().unwrapOr("");
+            if (type == "settings") {
+                joinObjTotal = std::max(joinObjTotal, (int)m["objs"].asInt().unwrapOr(0));
+                if (m.contains("song")) joinSong = (int)m["song"].asInt().unwrapOr(joinSong);
+                joinSongName = m["sname"].asString().unwrapOr(joinSongName);
+                joinSongArtist = m["sartist"].asString().unwrapOr(joinSongArtist);
+                auto lname = m["lname"].asString().unwrapOr("");
+                if (!lname.empty() && editor->m_level) editor->m_level->m_levelName = lname;
+                joinSettingsDone = true;
+            }
+            else if (type == "add") {
+                auto data = m["data"].asString().unwrapOr("");
+                joinObjDone += (int)std::count(data.begin(), data.end(), ';');
+            }
+            this->onMessage(m);
+            return;
+        }
+        if (++joinIdle > 30) this->finishJoin(); // nothing new for about half a second: done
+    }
+
     void onMessage(matjson::Value const& msg) {
         auto type = msg["type"].asString().unwrapOr("");
         auto editor = LevelEditorLayer::get();
@@ -1930,6 +2019,7 @@ public:
         c.sampleTouches();
         c.updateTouches();
         c.updateMoves(dt);
+        c.processJoin();
     }
 
     // Going to a playtest only pauses this node, the session continues afterwards.
@@ -1948,7 +2038,9 @@ void CollabClient::start(std::string const& code) {
     }
 
     ++session;
-    room = code;
+    joining = false;
+    joinQueue.clear();
+    room = toUpper(code);
     lastSeq = 0;
     busy = false;
     announcedConnected = false;
@@ -1984,6 +2076,96 @@ void CollabClient::start(std::string const& code) {
         "Joining room " + code + "... (server may take up to a minute to wake)",
         NotificationIcon::Loading
     )->show();
+}
+
+// ---------------------------------------------------------------
+// Loading screen while joining a level with a code
+// ---------------------------------------------------------------
+class JoinLoader : public CCLayerColor {
+    CCLabelBMFont* m_l1 = nullptr;
+    CCLabelBMFont* m_l2 = nullptr;
+    CCLabelBMFont* m_l3 = nullptr;
+
+public:
+    static JoinLoader* create() {
+        auto ret = new JoinLoader();
+        if (ret->init()) {
+            ret->autorelease();
+            return ret;
+        }
+        delete ret;
+        return nullptr;
+    }
+
+    bool init() {
+        if (!CCLayerColor::initWithColor(ccc4(0, 0, 0, 215))) return false;
+        auto win = CCDirector::get()->getWinSize();
+        auto title = CCLabelBMFont::create("Joining collab level...", "goldFont.fnt");
+        title->setScale(0.9f);
+        title->setPosition({win.width / 2, win.height / 2 + 70.f});
+        this->addChild(title);
+        auto mk = [&](float dy) {
+            auto l = CCLabelBMFont::create("", "bigFont.fnt");
+            l->setScale(0.5f);
+            l->setPosition({win.width / 2, win.height / 2 + dy});
+            this->addChild(l);
+            return l;
+        };
+        m_l1 = mk(25.f);
+        m_l2 = mk(-5.f);
+        m_l3 = mk(-35.f);
+        auto hint = CCLabelBMFont::create("Please wait (the server can take a minute to wake up)", "chatFont.fnt");
+        hint->setScale(0.8f);
+        hint->setPosition({win.width / 2, win.height / 2 - 75.f});
+        this->addChild(hint);
+        this->setTouchMode(kCCTouchesOneByOne);
+        this->setTouchEnabled(true);
+        this->schedule(schedule_selector(JoinLoader::tick), 0.1f);
+        this->tick(0.f);
+        return true;
+    }
+
+    void registerWithTouchDispatcher() override {
+        CCTouchDispatcher::get()->addTargetedDelegate(this, -700, true); // blocks the editor while loading
+    }
+    bool ccTouchBegan(CCTouch*, CCEvent*) override { return true; }
+
+    void tick(float) {
+        auto& c = CollabClient::get();
+        if (!c.joining) {
+            this->removeFromParent();
+            return;
+        }
+        m_l1->setString(c.joinConnected ? "Server: connected" : "Server: connecting...");
+        m_l2->setString(c.joinSettingsDone ? "Level settings & colors: done" : "Level settings & colors: waiting...");
+        m_l3->setString(
+            (c.joinObjTotal > 0 ? fmt::format("Objects: {} / {}", c.joinObjDone, c.joinObjTotal)
+                                : fmt::format("Objects: {}", c.joinObjDone)).c_str()
+        );
+    }
+};
+
+void CollabClient::startJoin(std::string const& code) {
+    this->start(code);
+    joining = true;
+    joinGotFirst = false;
+    joinConnected = false;
+    joinSettingsDone = false;
+    joinIdle = 0;
+    joinObjTotal = 0;
+    joinObjDone = 0;
+    joinSong = 0;
+    joinSongName.clear();
+    joinSongArtist.clear();
+    joinQueue.clear();
+    autoSendLevel = false;
+    if (auto scene = CCDirector::get()->getRunningScene()) {
+        if (auto old = scene->getChildByID("collab-join-loader"_spr)) old->removeFromParent();
+        if (auto loader = JoinLoader::create()) {
+            loader->setID("collab-join-loader"_spr);
+            scene->addChild(loader, 100000);
+        }
+    }
 }
 
 // ---------------------------------------------------------------
@@ -2058,7 +2240,7 @@ protected:
 
     bool init() {
         if (!Popup::init(270.f, 200.f)) return false;
-        this->setTitle("Live Collab");
+        this->setTitle(CollabClient::get().active ? "Room: " + CollabClient::get().room : "Live Collab");
 
         m_input = TextInput::create(180.f, "Room code");
         m_input->setCommonFilter(CommonFilter::Alphanumeric);
@@ -2073,15 +2255,21 @@ protected:
         );
         m_buttonMenu->addChildAtPosition(connectBtn, Anchor::Center, {-55.f, 5.f});
 
-        auto testBtn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Test"), this, menu_selector(CollabPopup::onTest)
+        // one click: make a code, open the room, copy the code
+        auto newBtn = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("New room"), this, menu_selector(CollabPopup::onNewRoom)
         );
-        m_buttonMenu->addChildAtPosition(testBtn, Anchor::Center, {55.f, 5.f});
+        m_buttonMenu->addChildAtPosition(newBtn, Anchor::Center, {55.f, 5.f});
 
         auto levelBtn = CCMenuItemSpriteExtra::create(
             ButtonSprite::create("Send my level"), this, menu_selector(CollabPopup::onSendLevel)
         );
-        m_buttonMenu->addChildAtPosition(levelBtn, Anchor::Center, {0.f, -45.f});
+        m_buttonMenu->addChildAtPosition(levelBtn, Anchor::Center, {-40.f, -45.f});
+
+        auto copyBtn = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Copy"), this, menu_selector(CollabPopup::onCopy)
+        );
+        m_buttonMenu->addChildAtPosition(copyBtn, Anchor::Center, {85.f, -45.f});
 
         return true;
     }
@@ -2096,16 +2284,26 @@ protected:
         this->onClose(nullptr);
     }
 
-    void onTest(CCObject*) {
-        if (!CollabClient::get().active) {
-            FLAlertLayer::create("Oops", "Connect to a room first.", "OK")->show();
+    void onNewRoom(CCObject*) {
+        auto code = makeRoomCode();
+        auto& c = CollabClient::get();
+        c.autoSendLevel = true; // the level goes into the room as soon as it is open
+        c.start(code);
+        utils::clipboard::write(code);
+        m_input->setString(code);
+        this->setTitle("Room: " + code);
+        Notification::create("Code " + code + " copied. Send it to your friend!", NotificationIcon::Success)->show();
+    }
+
+    void onCopy(CCObject*) {
+        auto& c = CollabClient::get();
+        auto code = c.active ? c.room : m_input->getString();
+        if (code.empty()) {
+            FLAlertLayer::create("Oops", "There is no code yet. Press New room.", "OK")->show();
             return;
         }
-        matjson::Value msg;
-        msg["type"] = "ping";
-        msg["text"] = "hello from your friend!";
-        CollabClient::get().sendMsg(msg);
-        Notification::create("Test sent", NotificationIcon::Success)->show();
+        utils::clipboard::write(code);
+        Notification::create("Code " + code + " copied", NotificationIcon::Success)->show();
     }
 
     void onSendLevel(CCObject*) {
@@ -2125,6 +2323,96 @@ public:
         }
         delete ret;
         return nullptr;
+    }
+};
+
+// ---------------------------------------------------------------
+// "My Levels": join a friend's level with a code
+// ---------------------------------------------------------------
+class JoinPopup : public Popup {
+protected:
+    TextInput* m_input = nullptr;
+
+    bool init() {
+        if (!Popup::init(270.f, 150.f)) return false;
+        this->setTitle("Join a level collab");
+
+        m_input = TextInput::create(150.f, "Enter the code");
+        m_input->setCommonFilter(CommonFilter::Alphanumeric);
+        m_input->setMaxCharCount(12);
+        m_mainLayer->addChildAtPosition(m_input, Anchor::Center, {-45.f, 20.f});
+
+        auto pasteBtn = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Paste"), this, menu_selector(JoinPopup::onPaste)
+        );
+        m_buttonMenu->addChildAtPosition(pasteBtn, Anchor::Center, {85.f, 20.f});
+
+        auto joinBtn = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Join"), this, menu_selector(JoinPopup::onJoin)
+        );
+        m_buttonMenu->addChildAtPosition(joinBtn, Anchor::Center, {0.f, -35.f});
+        return true;
+    }
+
+    void onPaste(CCObject*) {
+        std::string clean;
+        for (char c : utils::clipboard::read()) {
+            if (std::isalnum((unsigned char)c)) clean += c;
+        }
+        m_input->setString(clean.substr(0, 12));
+    }
+
+    void onJoin(CCObject*) {
+        auto code = toUpper(m_input->getString());
+        if (code.empty()) {
+            FLAlertLayer::create("Oops", "Enter the code first.", "OK")->show();
+            return;
+        }
+        // a new local level, like the "+" button, then straight into the editor
+        auto level = GJGameLevel::create();
+        level->m_levelName = "Collab Level";
+        level->m_levelType = GJLevelType::Editor;
+        level->m_isEditable = true;
+        if (auto mgr = LocalLevelManager::get()) {
+            if (mgr->m_localLevels) mgr->m_localLevels->insertObject(level, 0);
+        }
+        g_pendingJoinCode = code;
+        this->onClose(nullptr);
+        CCDirector::get()->replaceScene(CCTransitionFade::create(0.5f, LevelEditorLayer::scene(level, false)));
+    }
+
+public:
+    static JoinPopup* create() {
+        auto ret = new JoinPopup();
+        if (ret->init()) {
+            ret->autorelease();
+            return ret;
+        }
+        delete ret;
+        return nullptr;
+    }
+};
+
+class $modify(CollabBrowser, LevelBrowserLayer) {
+    bool init(GJSearchObject* search) {
+        if (!LevelBrowserLayer::init(search)) return false;
+        if (!search || search->m_searchType != SearchType::MyLevels) return true;
+
+        auto win = CCDirector::get()->getWinSize();
+        auto menu = CCMenu::create();
+        menu->setPosition({0.f, 0.f});
+        auto spr = ButtonSprite::create("Join Collab");
+        spr->setScale(0.55f);
+        auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(CollabBrowser::onJoinCollab));
+        btn->setPosition({75.f, 28.f});
+        btn->setID("join-collab-button"_spr);
+        menu->addChild(btn);
+        this->addChild(menu, 50);
+        return true;
+    }
+
+    void onJoinCollab(CCObject*) {
+        if (auto popup = JoinPopup::create()) popup->show();
     }
 };
 
@@ -3342,7 +3630,21 @@ class $modify(CollabEditorUI, EditorUI) {
             fab->setID("chat-fab"_spr);
             this->addChild(fab, 100);
         }
+        // opened from "Join Collab" in My Levels: connect once the scene is running
+        if (!g_pendingJoinCode.empty()) {
+            this->runAction(CCSequence::create(
+                CCDelayTime::create(0.9f),
+                CCCallFunc::create(this, callfunc_selector(CollabEditorUI::autoJoin)),
+                nullptr
+            ));
+        }
         return true;
+    }
+
+    void autoJoin() {
+        auto code = g_pendingJoinCode;
+        g_pendingJoinCode.clear();
+        if (!code.empty()) CollabClient::get().startJoin(code);
     }
 };
 
