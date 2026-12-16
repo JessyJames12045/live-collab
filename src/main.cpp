@@ -921,6 +921,14 @@ public:
             }
 
             if (!pr.hasView) continue;
+            if (pr.playing) {
+                // they are playtesting: only their running player (with the name above its head) is shown
+                auto lit = labels.find(cid);
+                if (lit != labels.end() && lit->second) lit->second->setVisible(false);
+                auto iit = icons.find(cid);
+                if (iit != icons.end() && iit->second) iit->second->setVisible(false);
+                continue;
+            }
             CCPoint c = pr.view;
 
             // their screen area (shrinks/grows when they zoom)
@@ -948,6 +956,7 @@ public:
             ic->setColor(pr.c1);
             ic->setSecondColor(pr.c2);
             ic->setOpacity(204);
+            ic->setVisible(true);
             ic->setPosition(c);
 
             // their name, top-left of their screen area
@@ -958,6 +967,7 @@ public:
                 layer->addChild(lbl, 10001);
             }
             lbl->setString(pr.name.c_str());
+            lbl->setVisible(true);
             lbl->setScale(0.35f * std::max(1.f, pr.w / 600.f));
             if (pr.w > 1.f && pr.h > 1.f) {
                 lbl->setPosition(ccp(c.x - pr.w / 2 + 6.f, c.y + pr.h / 2 - 6.f));
@@ -1190,6 +1200,14 @@ public:
         if (!active || !editor || !editor->m_objectLayer) return;
         auto layer = editor->m_objectLayer;
         double now = nowMs();
+
+        bool iPlay = (int)editor->m_playbackMode != 0;
+        if (overlay) overlay->setVisible(!iPlay);
+        if (hud) hud->setVisible(!iPlay);
+        if (iPlay) {
+            for (auto& [k, ic] : icons) if (ic) ic->setVisible(false);
+            for (auto& [k, lb] : labels) if (lb) lb->setVisible(false);
+        }
 
         for (auto it = ghosts.begin(); it != ghosts.end();) {
             auto& g = it->second;
