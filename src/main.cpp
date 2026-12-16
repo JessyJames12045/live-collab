@@ -7,6 +7,8 @@
 #include <Geode/ui/Popup.hpp>
 #include <Geode/ui/TextInput.hpp>
 #include <Geode/ui/ScrollLayer.hpp>
+#include <Geode/utils/permission.hpp>
+#include <Geode/utils/base64.hpp>
 #include <Geode/ui/Notification.hpp>
 #include <random>
 #include <unordered_map>
@@ -15,6 +17,8 @@
 #include <cmath>
 #include <chrono>
 #include <algorithm>
+#include <cstring>
+#include <fmod.hpp>
 
 using namespace geode::prelude;
 
@@ -227,31 +231,57 @@ public:
         ccColor3B c1 = {255, 255, 255};
         ccColor3B c2 = {255, 255, 255};
         bool mine = false;
+        std::vector<uint8_t> pcm; // voice message: 16 kHz mono 16-bit
+        float dur = 0.f;
+        int idx = 0;              // position in chatLog
     };
     std::vector<ChatMsg> chatLog;
     void pushChat(ChatMsg m); // defined after the chat window class
 
-    void sendChat(std::string const& text) {
-        if (!active || text.empty()) return;
+    ChatMsg makeMyChat() {
         auto gm = GameManager::get();
-        auto c1 = gm->colorForIdx(gm->getPlayerColor());
-        auto c2 = gm->colorForIdx(gm->getPlayerColor2());
         ChatMsg cm;
         cm.name = myName();
-        cm.text = text;
         cm.icon = (int)gm->getPlayerFrame();
-        cm.c1 = c1;
-        cm.c2 = c2;
+        cm.c1 = gm->colorForIdx(gm->getPlayerColor());
+        cm.c2 = gm->colorForIdx(gm->getPlayerColor2());
         cm.mine = true;
+        cm.idx = (int)chatLog.size();
+        return cm;
+    }
+
+    matjson::Value chatJson(ChatMsg const& cm) {
         matjson::Value m;
         m["type"] = "chat";
         m["name"] = cm.name;
         m["text"] = cm.text;
         m["icon"] = cm.icon;
-        m["r1"] = (int)c1.r; m["g1"] = (int)c1.g; m["b1"] = (int)c1.b;
-        m["r2"] = (int)c2.r; m["g2"] = (int)c2.g; m["b2"] = (int)c2.b;
+        m["r1"] = (int)cm.c1.r; m["g1"] = (int)cm.c1.g; m["b1"] = (int)cm.c1.b;
+        m["r2"] = (int)cm.c2.r; m["g2"] = (int)cm.c2.g; m["b2"] = (int)cm.c2.b;
+        return m;
+    }
+
+    void sendChat(std::string const& text) {
+        if (!active || text.empty()) return;
+        auto cm = this->makeMyChat();
+        cm.text = text;
+        this->sendMsg(this->chatJson(cm));
+        chatLog.push_back(std::move(cm));
+    }
+
+    void sendVoice(std::vector<uint8_t> const& pcm) {
+        if (!active || pcm.empty()) return;
+        auto cm = this->makeMyChat();
+        cm.pcm = pcm;
+        cm.dur = pcm.size() / 32000.f;
+        auto m = this->chatJson(cm);
+        m["dur"] = (double)cm.dur;
+        m["audio"] = geode::utils::base64::encode(
+            std::span<uint8_t const>(pcm.data(), pcm.size()), geode::utils::base64::Base64Variant::Normal
+        );
         this->sendMsg(m);
         chatLog.push_back(std::move(cm));
+        Notification::create("Sending voice message...", NotificationIcon::Loading)->show();
     }
 
     // messages are sent one at a time, in order
@@ -1344,8 +1374,15 @@ public:
             ChatMsg m;
             m.name = msg["name"].asString().unwrapOr("Friend");
             m.text = msg["text"].asString().unwrapOr("");
-            if (m.text.empty()) return;
             if (m.text.size() > 400) m.text.resize(400);
+            auto audio = msg["audio"].asString().unwrapOr("");
+            if (!audio.empty()) {
+                auto dec = geode::utils::base64::decode(audio, geode::utils::base64::Base64Variant::Normal);
+                if (dec.isOk()) m.pcm = dec.unwrap();
+                if (m.pcm.size() > (size_t)16000 * 2 * 16 || m.pcm.size() % 2) m.pcm.clear();
+                m.dur = m.pcm.size() / 32000.f;
+            }
+            if (m.text.empty() && m.pcm.empty()) return;
             m.icon = (int)msg["icon"].asInt().unwrapOr(1);
             m.c1 = ccColor3B{
                 (GLubyte)msg["r1"].asInt().unwrapOr(255), (GLubyte)msg["g1"].asInt().unwrapOr(255),
@@ -1711,7 +1748,7 @@ public:
 };
 
 // ---------------------------------------------------------------
-// Chat: a button in the editor and a pop-out chat window
+// Chat: a floating button in the editor and a pop-out chat window
 // ---------------------------------------------------------------
 
 // a rounded rectangle (bottom-left corner at 0,0) wrapped in a plain node
@@ -1719,21 +1756,65 @@ static CCNode* roundBox(float w, float h, float r, ccColor4F col) {
     auto holder = CCNode::create();
     holder->setContentSize({w, h});
     auto d = CCDrawNode::create();
-    r = std::min(r, std::min(w, h) / 2.f);
+    r = std::max(1.f, std::min(r, std::min(w, h) / 2.f - 0.5f));
     std::vector<CCPoint> pts;
+    auto add = [&](CCPoint p) {
+        // two points on top of each other would break the drawing
+        if (!pts.empty() && std::fabs(pts.back().x - p.x) < 0.05f && std::fabs(pts.back().y - p.y) < 0.05f) return;
+        pts.push_back(p);
+    };
     auto arc = [&](float cx, float cy, float startDeg) {
         for (int i = 0; i <= 8; i++) {
             float a = (startDeg + 90.f * i / 8.f) * 3.14159265f / 180.f;
-            pts.push_back(CCPoint(cx + std::cos(a) * r, cy + std::sin(a) * r));
+            add(CCPoint(cx + std::cos(a) * r, cy + std::sin(a) * r));
         }
     };
     arc(w - r, h - r, 0.f);
     arc(r, h - r, 90.f);
     arc(r, r, 180.f);
     arc(w - r, r, 270.f);
+    if (pts.size() > 2 && std::fabs(pts.front().x - pts.back().x) < 0.05f &&
+        std::fabs(pts.front().y - pts.back().y) < 0.05f) pts.pop_back();
     d->drawPolygon(pts.data(), (unsigned int)pts.size(), col, 0.f, ccc4f(0.f, 0.f, 0.f, 0.f));
     holder->addChild(d);
     return holder;
+}
+
+// a plain thin X
+static void drawCross(CCDrawNode* d, CCPoint c, float size, float thick, ccColor4F col) {
+    d->drawSegment(CCPoint(c.x - size, c.y - size), CCPoint(c.x + size, c.y + size), thick, col);
+    d->drawSegment(CCPoint(c.x - size, c.y + size), CCPoint(c.x + size, c.y - size), thick, col);
+}
+
+// a small microphone
+static void drawMic(CCDrawNode* d, CCPoint c, ccColor4F col) {
+    d->drawSegment(CCPoint(c.x, c.y + 1.5f), CCPoint(c.x, c.y + 5.f), 2.6f, col);
+    CCPoint prev;
+    for (int i = 0; i <= 10; i++) {
+        float a = (200.f + 140.f * i / 10.f) * 3.14159265f / 180.f;
+        CCPoint p(c.x + std::cos(a) * 5.8f, c.y + 2.5f + std::sin(a) * 5.8f);
+        if (i) d->drawSegment(prev, p, 0.8f, col);
+        prev = p;
+    }
+    d->drawSegment(CCPoint(c.x, c.y - 3.3f), CCPoint(c.x, c.y - 6.f), 0.8f, col);
+    d->drawSegment(CCPoint(c.x - 2.8f, c.y - 6.f), CCPoint(c.x + 2.8f, c.y - 6.f), 0.8f, col);
+}
+
+// play triangle or pause bars
+static void drawPlayGlyph(CCDrawNode* d, CCPoint c, bool playing, ccColor4F col) {
+    d->clear();
+    ccColor4F none = ccc4f(0.f, 0.f, 0.f, 0.f);
+    if (!playing) {
+        CCPoint tri[3] = {CCPoint(c.x - 3.f, c.y - 5.f), CCPoint(c.x + 5.f, c.y), CCPoint(c.x - 3.f, c.y + 5.f)};
+        d->drawPolygon(tri, 3, col, 0.f, none);
+    } else {
+        CCPoint a[4] = {CCPoint(c.x - 4.f, c.y - 4.5f), CCPoint(c.x - 1.f, c.y - 4.5f),
+                        CCPoint(c.x - 1.f, c.y + 4.5f), CCPoint(c.x - 4.f, c.y + 4.5f)};
+        CCPoint b[4] = {CCPoint(c.x + 1.f, c.y - 4.5f), CCPoint(c.x + 4.f, c.y - 4.5f),
+                        CCPoint(c.x + 4.f, c.y + 4.5f), CCPoint(c.x + 1.f, c.y + 4.5f)};
+        d->drawPolygon(a, 4, col, 0.f, none);
+        d->drawPolygon(b, 4, col, 0.f, none);
+    }
 }
 
 // breaks a message into lines that fit maxW (in screen units at the given font scale)
@@ -1769,15 +1850,38 @@ static std::string wrapChat(std::string const& raw, float maxW, float scale) {
     return out;
 }
 
+static std::string clockText(float seconds) {
+    int s = (int)std::round(seconds);
+    return fmt::format("{}:{:02}", s / 60, s % 60);
+}
+
 class ChatPopup : public Popup {
 protected:
     inline static ChatPopup* s_open = nullptr;
+
+    static constexpr int REC_RATE = 16000;
+    static constexpr int REC_MAX_SEC = 15;
 
     TextInput* m_input = nullptr;
     ScrollLayer* m_scroll = nullptr;
     CCLabelBMFont* m_empty = nullptr;
     bool m_closing = false;
     float m_listW = 0.f, m_listH = 0.f;
+
+    // voice recording
+    CCNode* m_micIdle = nullptr;
+    CCNode* m_micRec = nullptr;
+    CCNode* m_recBar = nullptr;
+    CCLabelBMFont* m_recLabel = nullptr;
+    FMOD::Sound* m_recSound = nullptr;
+    bool m_recording = false;
+
+    // voice playback
+    FMOD::Sound* m_playSound = nullptr;
+    FMOD::Channel* m_playChannel = nullptr;
+    int m_playIdx = -1;
+    struct Glyph { Ref<CCDrawNode> node; bool mine = false; };
+    std::unordered_map<int, Glyph> m_glyphs;
 
     bool init() {
         auto win = CCDirector::get()->getWinSize();
@@ -1819,10 +1923,10 @@ protected:
 
         // message list
         m_listW = W - 16.f;
-        m_listH = H - 36.f - 56.f;
+        m_listH = H - 36.f - 60.f;
         m_scroll = ScrollLayer::create({m_listW, m_listH});
         m_scroll->setAnchorPoint({0.f, 0.f});
-        m_scroll->setPosition({8.f, 56.f});
+        m_scroll->setPosition({8.f, 60.f});
         m_scroll->m_contentLayer->setLayout(
             ColumnLayout::create()
                 ->setAxisReverse(true)
@@ -1839,38 +1943,100 @@ protected:
         m_empty->setPosition({W / 2.f, H / 2.f});
         m_mainLayer->addChild(m_empty);
 
-        // message box + send button
-        float rowY = 28.f;
-        float inputW = W - 16.f - 62.f;
-        m_input = TextInput::create(inputW, "Message", "chatFont.fnt");
+        // bottom row: mic | message box | send
+        float rowY = 30.f;
+        float inputX = 8.f + 34.f + 6.f;
+        float inputW = W - inputX - 8.f - 56.f - 6.f;
+        float inputH = 40.f;
+
+        // mic button (turns into a red cancel button while recording)
+        auto micLook = CCNode::create();
+        micLook->setContentSize({34.f, 34.f});
+        m_micIdle = CCNode::create();
+        m_micIdle->addChild(roundBox(34.f, 34.f, 17.f, ccc4f(0.12f, 0.55f, 1.f, 1.f)));
+        auto micGlyph = CCDrawNode::create();
+        drawMic(micGlyph, {17.f, 17.f}, ccc4f(1.f, 1.f, 1.f, 1.f));
+        m_micIdle->addChild(micGlyph);
+        m_micRec = CCNode::create();
+        m_micRec->addChild(roundBox(34.f, 34.f, 17.f, ccc4f(0.9f, 0.2f, 0.2f, 1.f)));
+        auto cancelGlyph = CCDrawNode::create();
+        drawCross(cancelGlyph, {17.f, 17.f}, 6.f, 1.2f, ccc4f(1.f, 1.f, 1.f, 1.f));
+        m_micRec->addChild(cancelGlyph);
+        m_micRec->setVisible(false);
+        micLook->addChild(m_micIdle);
+        micLook->addChild(m_micRec);
+        auto micBtn = CCMenuItemSpriteExtra::create(micLook, this, menu_selector(ChatPopup::onMic));
+        m_buttonMenu->addChildAtPosition(micBtn, Anchor::BottomLeft, {8.f + 17.f, rowY});
+
+        m_input = TextInput::create(CCSize{inputW, inputH}, "Message", "chatFont.fnt");
         m_input->setMaxCharCount(200);
-        m_mainLayer->addChildAtPosition(m_input, Anchor::BottomLeft, {8.f + inputW / 2.f, rowY});
+        m_input->setTextColor(ccColor4B{0, 0, 0, 255});
+        m_input->setPlaceholderColor(ccColor4B{90, 90, 90, 255});
+        m_input->setEnterCallback([this](std::string const&) { this->onSend(nullptr); });
+        m_mainLayer->addChildAtPosition(m_input, Anchor::BottomLeft, {inputX + inputW / 2.f, rowY});
+
+        // shown instead of the message box while recording
+        m_recBar = CCNode::create();
+        m_recBar->setContentSize({inputW, inputH});
+        m_recBar->addChild(roundBox(inputW, inputH, inputH / 2.f, ccc4f(1.f, 0.9f, 0.9f, 1.f)));
+        auto dot = roundBox(10.f, 10.f, 5.f, ccc4f(0.9f, 0.15f, 0.15f, 1.f));
+        dot->setPosition({16.f, inputH / 2.f - 5.f});
+        m_recBar->addChild(dot);
+        m_recLabel = CCLabelBMFont::create("Recording 0:00", "chatFont.fnt");
+        m_recLabel->setColor({160, 30, 30});
+        m_recLabel->setScale(0.75f);
+        m_recLabel->setAnchorPoint({0.f, 0.5f});
+        m_recLabel->setPosition({34.f, inputH / 2.f});
+        m_recBar->addChild(m_recLabel);
+        m_recBar->setPosition({inputX, rowY - inputH / 2.f});
+        m_recBar->setVisible(false);
+        m_mainLayer->addChild(m_recBar);
 
         auto sendSpr = ButtonSprite::create("Send", "goldFont.fnt", "GJ_button_02.png", 0.8f);
-        sendSpr->setScale(0.75f);
+        sendSpr->setScale(0.8f);
         auto sendBtn = CCMenuItemSpriteExtra::create(sendSpr, this, menu_selector(ChatPopup::onSend));
         m_buttonMenu->addChildAtPosition(sendBtn, Anchor::BottomLeft, {W - 8.f - 28.f, rowY});
 
-        // tall exit button on the right
+        // tall exit button on the right (a plain X)
         auto pill = roundBox(34.f, H, 17.f, ccc4f(1.f, 1.f, 1.f, 1.f));
-        auto x = CCLabelBMFont::create("X", "bigFont.fnt");
-        x->setColor({0, 0, 0});
-        x->setScale(0.7f);
-        x->setPosition({17.f, H / 2.f});
-        pill->addChild(x);
+        auto xd = CCDrawNode::create();
+        drawCross(xd, {17.f, H / 2.f}, 7.f, 1.3f, ccc4f(0.f, 0.f, 0.f, 1.f));
+        pill->addChild(xd);
         auto exitBtn = CCMenuItemSpriteExtra::create(pill, this, menu_selector(ChatPopup::onExit));
         m_buttonMenu->addChildAtPosition(exitBtn, Anchor::Right, {23.f, 0.f});
 
         // everything that was said before the window opened
         for (auto const& m : CollabClient::get().chatLog) this->addMessage(m);
 
+        this->schedule(schedule_selector(ChatPopup::tick), 0.1f);
         handleTouchPriority(this);
         s_open = this;
         return true;
     }
 
+    // ---------------- rows
     CCNode* makeRow(CollabClient::ChatMsg const& m) {
-        const float s = 0.58f, padX = 9.f, padY = 6.f;
+        return m.pcm.empty() ? this->makeTextRow(m) : this->makeVoiceRow(m);
+    }
+
+    void addAvatarAndName(CCNode* row, CollabClient::ChatMsg const& m, float bx, float bubbleTop, float rowH) {
+        auto name = CCLabelBMFont::create(m.name.c_str(), "chatFont.fnt");
+        name->setScale(0.5f);
+        name->setColor({110, 110, 110});
+        name->setAnchorPoint({0.f, 0.5f});
+        name->setPosition({bx + 2.f, bubbleTop + 7.f});
+        row->addChild(name);
+
+        auto sp = SimplePlayer::create(m.icon);
+        sp->setColor(m.c1);
+        sp->setSecondColor(m.c2);
+        sp->setScale(0.62f);
+        sp->setPosition({19.f, rowH - 17.f});
+        row->addChild(sp);
+    }
+
+    CCNode* makeTextRow(CollabClient::ChatMsg const& m) {
+        const float s = 0.58f, padX = 10.f, padY = 7.f;
         auto wrapped = wrapChat(m.text, m_listW * 0.55f, s);
         auto lbl = CCLabelBMFont::create(wrapped.c_str(), "chatFont.fnt");
         lbl->setScale(s);
@@ -1887,7 +2053,7 @@ protected:
 
         float bx = m.mine ? m_listW - bw - 6.f : 38.f;
         auto bubble = roundBox(
-            bw, bh, 11.f,
+            bw, bh, 12.f,
             m.mine ? ccc4f(0.12f, 0.55f, 1.f, 1.f) : ccc4f(0.93f, 0.93f, 0.93f, 1.f)
         );
         bubble->setPosition({bx, 2.f});
@@ -1895,25 +2061,100 @@ protected:
         lbl->setPosition({bx + bw / 2.f, 2.f + bh / 2.f});
         row->addChild(lbl);
 
-        if (!m.mine) {
-            auto name = CCLabelBMFont::create(m.name.c_str(), "chatFont.fnt");
-            name->setScale(0.5f);
-            name->setColor({110, 110, 110});
-            name->setAnchorPoint({0.f, 0.5f});
-            name->setPosition({bx + 2.f, 2.f + bh + 7.f});
-            row->addChild(name);
-
-            auto sp = SimplePlayer::create(m.icon);
-            sp->setColor(m.c1);
-            sp->setSecondColor(m.c2);
-            sp->setScale(0.62f);
-            sp->setPosition({19.f, rowH - 17.f});
-            row->addChild(sp);
-        }
+        if (!m.mine) this->addAvatarAndName(row, m, bx, 2.f + bh, rowH);
         return row;
     }
 
+    CCNode* makeVoiceRow(CollabClient::ChatMsg const& m) {
+        const float bw = 160.f, bh = 34.f;
+        float nameH = m.mine ? 0.f : 12.f;
+        float rowH = bh + nameH + 4.f;
+        auto row = CCNode::create();
+        row->setContentSize({m_listW, rowH});
+
+        float bx = m.mine ? m_listW - bw - 6.f : 38.f;
+        auto fg = m.mine ? ccc4f(1.f, 1.f, 1.f, 1.f) : ccc4f(0.1f, 0.1f, 0.1f, 1.f);
+        auto bubble = roundBox(
+            bw, bh, 14.f,
+            m.mine ? ccc4f(0.12f, 0.55f, 1.f, 1.f) : ccc4f(0.93f, 0.93f, 0.93f, 1.f)
+        );
+        bubble->setPosition({bx, 2.f});
+        row->addChild(bubble);
+
+        // play button
+        auto look = CCNode::create();
+        look->setContentSize({26.f, 26.f});
+        look->addChild(roundBox(
+            26.f, 26.f, 13.f,
+            m.mine ? ccc4f(1.f, 1.f, 1.f, 1.f) : ccc4f(0.1f, 0.1f, 0.1f, 1.f)
+        ));
+        auto glyph = CCDrawNode::create();
+        drawPlayGlyph(
+            glyph, {13.f, 13.f}, false,
+            m.mine ? ccc4f(0.12f, 0.55f, 1.f, 1.f) : ccc4f(1.f, 1.f, 1.f, 1.f)
+        );
+        look->addChild(glyph);
+        m_glyphs[m.idx] = Glyph{Ref<CCDrawNode>(glyph), m.mine};
+
+        auto menu = CCMenu::create();
+        menu->setPosition({0.f, 0.f});
+        menu->setTouchPriority(-520); // above the scroll layer so the tap reaches the button
+        auto btn = CCMenuItemSpriteExtra::create(look, this, menu_selector(ChatPopup::onPlay));
+        btn->setTag(m.idx);
+        btn->setPosition({bx + 8.f + 13.f, 2.f + bh / 2.f});
+        menu->addChild(btn);
+        row->addChild(menu);
+
+        // waveform
+        auto wave = CCDrawNode::create();
+        const int bars = 22;
+        float wx = bx + 8.f + 26.f + 8.f;
+        float ww = bw - (8.f + 26.f + 8.f) - 34.f;
+        auto const* samples = reinterpret_cast<int16_t const*>(m.pcm.data());
+        size_t n = m.pcm.size() / 2;
+        for (int i = 0; i < bars; i++) {
+            size_t a = n * i / bars, b = std::max(a + 1, n * (i + 1) / bars);
+            int peak = 0;
+            for (size_t k = a; k < b && k < n; k++) peak = std::max(peak, std::abs((int)samples[k]));
+            float amp = std::min(1.f, peak / 12000.f);
+            float h = 3.f + amp * 14.f;
+            float x = wx + ww * i / (bars - 1);
+            wave->drawSegment(
+                CCPoint(x, 2.f + bh / 2.f - h / 2.f), CCPoint(x, 2.f + bh / 2.f + h / 2.f), 1.1f, fg
+            );
+        }
+        row->addChild(wave);
+
+        auto dur = CCLabelBMFont::create(clockText(m.dur).c_str(), "chatFont.fnt");
+        dur->setScale(0.55f);
+        dur->setColor(m.mine ? ccColor3B{255, 255, 255} : ccColor3B{0, 0, 0});
+        dur->setAnchorPoint({1.f, 0.5f});
+        dur->setPosition({bx + bw - 10.f, 2.f + bh / 2.f});
+        row->addChild(dur);
+
+        if (!m.mine) this->addAvatarAndName(row, m, bx, 2.f + bh, rowH);
+        return row;
+    }
+
+    // ---------------- sending
     void onSend(CCObject*) {
+        auto& c = CollabClient::get();
+        if (!c.active) {
+            Notification::create("Not connected to a room", NotificationIcon::Error)->show();
+            return;
+        }
+        if (m_recording) {
+            auto pcm = this->stopRecorder();
+            this->setRecordingUI(false);
+            if (pcm.size() < (size_t)REC_RATE * 2 * 4 / 10) { // shorter than 0.4 s
+                Notification::create("Voice message too short", NotificationIcon::Warning)->show();
+                return;
+            }
+            c.sendVoice(pcm);
+            if (!c.chatLog.empty()) this->addMessage(c.chatLog.back());
+            return;
+        }
+
         auto text = m_input->getString();
         while (!text.empty() && text.back() == ' ') text.pop_back();
         size_t start = 0;
@@ -1921,11 +2162,6 @@ protected:
         text = text.substr(start);
         if (text.empty()) return;
 
-        auto& c = CollabClient::get();
-        if (!c.active) {
-            Notification::create("Not connected to a room", NotificationIcon::Error)->show();
-            return;
-        }
         c.sendChat(text);
         m_input->setString("");
         if (!c.chatLog.empty()) this->addMessage(c.chatLog.back());
@@ -1939,10 +2175,200 @@ protected:
         Popup::onClose(nullptr);
     }
 
+    // ---------------- recording
+    void setRecordingUI(bool rec) {
+        m_recording = rec;
+        m_micIdle->setVisible(!rec);
+        m_micRec->setVisible(rec);
+        m_recBar->setVisible(rec);
+        m_input->setVisible(!rec);
+        m_input->setEnabled(!rec);
+        if (rec) m_recLabel->setString("Recording 0:00");
+    }
+
+    void onMic(CCObject*) {
+        if (m_recording) { // red button: throw the recording away
+            this->stopRecorder();
+            this->setRecordingUI(false);
+            return;
+        }
+        this->stopPlayback();
+        namespace perm = geode::utils::permission;
+        if (perm::getPermissionStatus(perm::Permission::RecordAudio)) {
+            this->startRecorder();
+        } else {
+            Ref<ChatPopup> self(this);
+            perm::requestPermission(perm::Permission::RecordAudio, [self](bool granted) {
+                if (granted) {
+                    self->startRecorder();
+                } else {
+                    Notification::create(
+                        "Microphone is off. Turn it on in the Geode launcher permissions.",
+                        NotificationIcon::Error
+                    )->show();
+                }
+            });
+        }
+    }
+
+    void startRecorder() {
+        if (m_recording || m_closing) return;
+        auto engine = FMODAudioEngine::get();
+        if (!engine || !engine->m_system) return;
+        auto sys = engine->m_system;
+
+        int drivers = 0, connected = 0;
+        sys->getRecordNumDrivers(&drivers, &connected);
+        if (drivers <= 0) {
+            Notification::create("No microphone found", NotificationIcon::Error)->show();
+            return;
+        }
+
+        FMOD_CREATESOUNDEXINFO ex;
+        std::memset(&ex, 0, sizeof(ex));
+        ex.cbsize = sizeof(ex);
+        ex.numchannels = 1;
+        ex.format = FMOD_SOUND_FORMAT_PCM16;
+        ex.defaultfrequency = REC_RATE;
+        ex.length = REC_RATE * 2 * REC_MAX_SEC;
+        if (sys->createSound(nullptr, FMOD_OPENUSER | FMOD_LOOP_OFF | FMOD_CREATESAMPLE, &ex, &m_recSound) != FMOD_OK
+            || !m_recSound) {
+            m_recSound = nullptr;
+            Notification::create("Could not start the microphone", NotificationIcon::Error)->show();
+            return;
+        }
+        if (sys->recordStart(0, m_recSound, false) != FMOD_OK) {
+            m_recSound->release();
+            m_recSound = nullptr;
+            Notification::create("Could not start recording", NotificationIcon::Error)->show();
+            return;
+        }
+        this->setRecordingUI(true);
+    }
+
+    unsigned int recordPosition() {
+        auto engine = FMODAudioEngine::get();
+        unsigned int pos = 0;
+        if (engine && engine->m_system) engine->m_system->getRecordPosition(0, &pos);
+        return pos;
+    }
+
+    // stops the microphone and returns what was recorded (16 kHz mono 16-bit)
+    std::vector<uint8_t> stopRecorder() {
+        std::vector<uint8_t> out;
+        if (!m_recSound) return out;
+        auto engine = FMODAudioEngine::get();
+        if (engine && engine->m_system) {
+            auto sys = engine->m_system;
+            unsigned int pos = 0;
+            sys->getRecordPosition(0, &pos);
+            bool stillRecording = false;
+            sys->isRecording(0, &stillRecording);
+            sys->recordStop(0);
+            unsigned int maxPos = REC_RATE * REC_MAX_SEC;
+            if (!stillRecording && pos == 0) pos = maxPos; // the buffer filled up
+            pos = std::min(pos, maxPos);
+
+            void* p1 = nullptr; void* p2 = nullptr;
+            unsigned int l1 = 0, l2 = 0;
+            if (pos > 0 && m_recSound->lock(0, pos * 2, &p1, &p2, &l1, &l2) == FMOD_OK) {
+                if (p1 && l1) out.insert(out.end(), (uint8_t*)p1, (uint8_t*)p1 + l1);
+                if (p2 && l2) out.insert(out.end(), (uint8_t*)p2, (uint8_t*)p2 + l2);
+                m_recSound->unlock(p1, p2, l1, l2);
+            }
+        }
+        m_recSound->release();
+        m_recSound = nullptr;
+        return out;
+    }
+
+    // ---------------- playback
+    void onPlay(CCObject* sender) {
+        int idx = static_cast<CCNode*>(sender)->getTag();
+        bool wasThis = m_playIdx == idx;
+        this->stopPlayback();
+        if (wasThis) return; // second tap = stop
+        auto& log = CollabClient::get().chatLog;
+        if (idx < 0 || idx >= (int)log.size() || log[idx].pcm.empty()) return;
+        auto& m = log[idx];
+
+        auto engine = FMODAudioEngine::get();
+        if (!engine || !engine->m_system) return;
+        auto sys = engine->m_system;
+
+        FMOD_CREATESOUNDEXINFO ex;
+        std::memset(&ex, 0, sizeof(ex));
+        ex.cbsize = sizeof(ex);
+        ex.length = (unsigned int)m.pcm.size();
+        ex.numchannels = 1;
+        ex.defaultfrequency = REC_RATE;
+        ex.format = FMOD_SOUND_FORMAT_PCM16;
+        FMOD::Sound* snd = nullptr;
+        if (sys->createSound(
+                reinterpret_cast<char const*>(m.pcm.data()),
+                FMOD_OPENMEMORY | FMOD_OPENRAW | FMOD_CREATESAMPLE | FMOD_2D | FMOD_LOOP_OFF, &ex, &snd
+            ) != FMOD_OK || !snd) {
+            Notification::create("Could not play this message", NotificationIcon::Error)->show();
+            return;
+        }
+        FMOD::Channel* ch = nullptr;
+        if (sys->playSound(snd, nullptr, false, &ch) != FMOD_OK || !ch) {
+            snd->release();
+            Notification::create("Could not play this message", NotificationIcon::Error)->show();
+            return;
+        }
+        m_playSound = snd;
+        m_playChannel = ch;
+        m_playIdx = idx;
+        this->drawGlyph(idx, true);
+    }
+
+    void drawGlyph(int idx, bool playing) {
+        auto it = m_glyphs.find(idx);
+        if (it == m_glyphs.end() || !it->second.node) return;
+        drawPlayGlyph(
+            it->second.node, {13.f, 13.f}, playing,
+            it->second.mine ? ccc4f(0.12f, 0.55f, 1.f, 1.f) : ccc4f(1.f, 1.f, 1.f, 1.f)
+        );
+    }
+
+    void releaseAudio() {
+        if (m_playChannel) { m_playChannel->stop(); m_playChannel = nullptr; }
+        if (m_playSound) { m_playSound->release(); m_playSound = nullptr; }
+        if (m_recSound) {
+            auto engine = FMODAudioEngine::get();
+            if (engine && engine->m_system) engine->m_system->recordStop(0);
+            m_recSound->release();
+            m_recSound = nullptr;
+        }
+    }
+
+    void stopPlayback() {
+        if (m_playChannel) { m_playChannel->stop(); m_playChannel = nullptr; }
+        if (m_playSound) { m_playSound->release(); m_playSound = nullptr; }
+        if (m_playIdx >= 0) this->drawGlyph(m_playIdx, false);
+        m_playIdx = -1;
+    }
+
+    void tick(float) {
+        if (m_recording && m_recSound) {
+            float sec = this->recordPosition() / (float)REC_RATE;
+            bool full = sec >= REC_MAX_SEC - 0.2f;
+            m_recLabel->setString(
+                (full ? "Max length " : "Recording ") + clockText(std::min(sec, (float)REC_MAX_SEC))
+            );
+        }
+        if (m_playChannel) {
+            bool playing = false;
+            if (m_playChannel->isPlaying(&playing) != FMOD_OK || !playing) this->stopPlayback();
+        }
+    }
+
 public:
     static ChatPopup* current() { return s_open; }
 
     ~ChatPopup() {
+        this->releaseAudio();
         if (s_open == this) s_open = nullptr;
     }
 
@@ -1963,6 +2389,7 @@ public:
         cl->updateLayout();
         if (atBottom || m.mine) cl->setPositionY(0.f);
         if (m_empty) m_empty->setVisible(false);
+        handleTouchPriority(this);
     }
 
     // opening: the window pops out
@@ -1975,6 +2402,8 @@ public:
     void onClose(CCObject*) {
         if (m_closing) return;
         m_closing = true;
+        if (m_recording) { this->stopRecorder(); m_recording = false; }
+        this->stopPlayback();
         this->runAction(CCFadeTo::create(0.2f, 0));
         m_mainLayer->runAction(CCSequence::create(
             CCEaseBackIn::create(CCScaleTo::create(0.2f, 0.01f)),
@@ -1985,10 +2414,15 @@ public:
 };
 
 void CollabClient::pushChat(ChatMsg m) {
+    m.idx = (int)chatLog.size();
     chatLog.push_back(m);
     if (m.mine) return;
     if (auto popup = ChatPopup::current()) {
         popup->addMessage(m);
+        return;
+    }
+    if (!m.pcm.empty()) {
+        Notification::create(m.name + " sent a voice message", NotificationIcon::Info)->show();
         return;
     }
     auto text = m.text;
@@ -1996,49 +2430,141 @@ void CollabClient::pushChat(ChatMsg m) {
     Notification::create(m.name + ": " + text, NotificationIcon::Info)->show();
 }
 
-// the chat button in the top bar of the editor
-class $modify(CollabEditorUI, EditorUI) {
-    bool init(LevelEditorLayer* editor) {
-        if (!EditorUI::init(editor)) return false;
+static void openChatWindow() {
+    if (ChatPopup::current()) return;
+    if (!CollabClient::get().active) {
+        FLAlertLayer::create(
+            "Chat", "Connect to a room first.\nOpen the pause menu and press <cy>Collab</c>.", "OK"
+        )->show();
+        return;
+    }
+    if (auto popup = ChatPopup::create()) {
+        popup->show();
+        popup->popOut();
+    }
+}
 
+// The chat button: floats above the editor, tap to chat, hold and drag to move it anywhere.
+class ChatFab : public CCLayer {
+protected:
+    CCNode* m_look = nullptr;
+    bool m_down = false, m_moved = false;
+    CCPoint m_grab, m_startPos;
+
+    static bool overlayOpen() {
+        if (ChatPopup::current()) return true;
+        auto scene = CCDirector::get()->getRunningScene();
+        if (!scene || !scene->getChildren()) return false;
+        for (auto child : CCArrayExt<CCNode*>(scene->getChildren())) {
+            if (!child) continue;
+            if (typeinfo_cast<FLAlertLayer*>(child)) return true;
+            if (typeinfo_cast<EditorPauseLayer*>(child)) return true;
+        }
+        return false;
+    }
+
+    bool init(CCPoint pos) {
+        if (!CCLayer::init()) return false;
         CCNode* look = CCSprite::create("chat-icon.png"_spr);
         if (!look) {
             auto fallback = ButtonSprite::create("Chat");
             fallback->setScale(0.5f);
             look = fallback;
         }
-        auto btn = CCMenuItemSpriteExtra::create(look, this, menu_selector(CollabEditorUI::onChatButton));
-        btn->setID("chat-button"_spr);
+        m_look = look;
+        m_look->setPosition(pos);
+        this->addChild(m_look);
 
-        // left of the position slider at the top
+        this->setTouchMode(kCCTouchesOneByOne);
+        this->setTouchPriority(-300);
+        this->setTouchEnabled(true);
+        return true;
+    }
+
+public:
+    static ChatFab* create(CCPoint pos) {
+        auto ret = new ChatFab();
+        if (ret->init(pos)) {
+            ret->autorelease();
+            return ret;
+        }
+        delete ret;
+        return nullptr;
+    }
+
+    bool ccTouchBegan(CCTouch* touch, CCEvent*) override {
+        for (CCNode* n = this; n; n = n->getParent()) {
+            if (!n->isVisible()) return false;
+        }
+        if (overlayOpen()) return false;
+        auto p = this->convertTouchToNodeSpace(touch);
+        if (ccpDistance(p, m_look->getPosition()) > 22.f) return false;
+        m_down = true;
+        m_moved = false;
+        m_grab = p;
+        m_startPos = m_look->getPosition();
+        m_look->stopAllActions();
+        m_look->setScale(0.9f);
+        return true;
+    }
+
+    void ccTouchMoved(CCTouch* touch, CCEvent*) override {
+        if (!m_down) return;
+        auto p = this->convertTouchToNodeSpace(touch);
+        if (!m_moved && ccpDistance(p, m_grab) < 7.f) return;
+        m_moved = true;
+        m_look->setScale(1.1f);
+        auto win = CCDirector::get()->getWinSize();
+        auto np = m_startPos + (p - m_grab);
+        np.x = std::max(18.f, std::min(win.width - 18.f, np.x));
+        np.y = std::max(18.f, std::min(win.height - 18.f, np.y));
+        m_look->setPosition(np);
+    }
+
+    void ccTouchEnded(CCTouch*, CCEvent*) override {
+        if (!m_down) return;
+        m_down = false;
+        m_look->runAction(CCEaseBackOut::create(CCScaleTo::create(0.15f, 1.f)));
+        if (m_moved) {
+            auto win = CCDirector::get()->getWinSize();
+            auto pos = m_look->getPosition();
+            Mod::get()->setSavedValue<float>("chat-fab-x", pos.x / win.width);
+            Mod::get()->setSavedValue<float>("chat-fab-y", pos.y / win.height);
+        } else {
+            openChatWindow();
+        }
+    }
+
+    void ccTouchCancelled(CCTouch*, CCEvent*) override {
+        if (!m_down) return;
+        m_down = false;
+        m_look->runAction(CCEaseBackOut::create(CCScaleTo::create(0.15f, 1.f)));
+    }
+};
+
+class $modify(CollabEditorUI, EditorUI) {
+    bool init(LevelEditorLayer* editor) {
+        if (!EditorUI::init(editor)) return false;
+
+        // first time: left of the position slider at the top
         auto win = CCDirector::get()->getWinSize();
         CCPoint pos = {win.width / 2.f - 108.f, win.height - 24.f};
         if (auto slider = this->getChildByType<Slider>(0)) {
             pos = slider->getPosition() + CCPoint(-108.f, 0.f);
         }
-        pos.x += (float)Mod::get()->getSettingValue<int64_t>("chat-button-x");
-        pos.y += (float)Mod::get()->getSettingValue<int64_t>("chat-button-y");
-
-        auto menu = CCMenu::create();
-        menu->setPosition({0.f, 0.f});
-        btn->setPosition(pos);
-        menu->addChild(btn);
-        this->addChild(menu, 50);
+        // after that: wherever it was dragged to
+        auto mod = Mod::get();
+        if (mod->hasSavedValue("chat-fab-x") && mod->hasSavedValue("chat-fab-y")) {
+            pos = CCPoint(
+                mod->getSavedValue<float>("chat-fab-x", 0.5f) * win.width,
+                mod->getSavedValue<float>("chat-fab-y", 0.9f) * win.height
+            );
+        }
+        if (auto fab = ChatFab::create(pos)) {
+            fab->setID("chat-fab"_spr);
+            this->addChild(fab, 100);
+        }
         return true;
-    }
-
-    void onChatButton(CCObject*) {
-        if (ChatPopup::current()) return;
-        if (!CollabClient::get().active) {
-            FLAlertLayer::create(
-                "Chat", "Connect to a room first.\nOpen the pause menu and press <cy>Collab</c>.", "OK"
-            )->show();
-            return;
-        }
-        if (auto popup = ChatPopup::create()) {
-            popup->show();
-            popup->popOut();
-        }
     }
 };
 
