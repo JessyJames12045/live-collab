@@ -2354,9 +2354,9 @@ protected:
         if (m_recording && m_recSound) {
             float sec = this->recordPosition() / (float)REC_RATE;
             bool full = sec >= REC_MAX_SEC - 0.2f;
-            m_recLabel->setString(
-                (full ? "Max length " : "Recording ") + clockText(std::min(sec, (float)REC_MAX_SEC))
-            );
+            auto labelText = std::string(full ? "Max length " : "Recording ")
+                + clockText(std::min(sec, (float)REC_MAX_SEC));
+            m_recLabel->setString(labelText.c_str());
         }
         if (m_playChannel) {
             bool playing = false;
