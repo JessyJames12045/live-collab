@@ -1975,7 +1975,6 @@ public:
     void onClose(CCObject*) {
         if (m_closing) return;
         m_closing = true;
-        if (m_input) m_input->defocus();
         this->runAction(CCFadeTo::create(0.2f, 0));
         m_mainLayer->runAction(CCSequence::create(
             CCEaseBackIn::create(CCScaleTo::create(0.2f, 0.01f)),
