@@ -134,3 +134,10 @@ Added by the Claude that built the sync/ghost features (not the chat).
 - `CollabEditorUI::init` sees `g_pendingJoinCode` and, 0.9 s later, calls `CollabClient::startJoin(code)`. That starts the normal session and sets `joining = true`. While joining, `poll()` puts the host's messages into `joinQueue`; `processJoin()` (called from `CollabPoller::update`) applies one message per frame and tracks `joinSettingsDone`, `joinObjDone / joinObjTotal`. `JoinLoader` is the full-screen loading overlay that shows these. After half a second with an empty queue, `finishJoin()` runs: it shows "Download song?" (title, artist, ID, No / Yes) if the host's song is a custom song that is not downloaded (`MusicDownloadManager::isSongDownloaded`).
 - The host's full `settings` message now also carries `lname` (level name), `objs` (object count), `sname` and `sartist` (song title and artist).
 - Replays rely on the server log (`MAX_LOG`, 5000 messages), so a very long session can lose the oldest objects for a new joiner. If that happens, make the host press **Send my level** after the joiner connects, or raise `MAX_LOG`.
+
+---
+# Addendum (v0.15.0): join icon, popup layout, song download flow
+
+- **Join Collab** is now a round icon (`resources/join-collab.png`) on the left side of My Levels (above the two round buttons). If the image is missing it falls back to the old text button.
+- **Collab popup:** buttons are scaled to 0.7 and spaced so they no longer overlap. The pause-menu **Collab** button sits lower so the level length label stays visible.
+- **Song flow** (`askDownloadSong` / `SongDownloadScreen`): "Download song?" (No = skip, Yes) -> blocking "Downloading song..." screen (polls `isSongDownloaded` every 0.25 s) -> "Song download complete!" + **Continue**; after 45 s without success -> "Song download failed. Retry?" (No = skip, Yes = wait screen again).
