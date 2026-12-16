@@ -3,7 +3,7 @@
   "gd": {
     "android": "2.2091"
   },
-  "version": "v0.10.0",
+  "version": "v0.11.0",
   "id": "tsundere.live-collab",
   "name": "Live Collab",
   "developer": "Tsundere",
@@ -18,6 +18,27 @@
       "name": "Server URL",
       "description": "The collab relay server.",
       "default": "https://live-collab-mdbp.onrender.com"
+    },
+    "chat-button-x": {
+      "type": "int",
+      "name": "Chat button X",
+      "description": "Nudge the chat button left (-) or right (+). Re-open the editor to apply.",
+      "default": 0,
+      "min": -300,
+      "max": 300
+    },
+    "chat-button-y": {
+      "type": "int",
+      "name": "Chat button Y",
+      "description": "Nudge the chat button down (-) or up (+). Re-open the editor to apply.",
+      "default": 0,
+      "min": -300,
+      "max": 300
     }
+  },
+  "resources": {
+    "sprites": [
+      "resources/chat-icon.png"
+    ]
   }
 }
