@@ -382,6 +382,28 @@ public:
     std::unordered_map<std::string, Ref<CCLabelBMFont>> labels;
     std::unordered_map<std::string, Ref<SimplePlayer>> icons;
     std::unordered_map<std::string, int> iconIds;
+    // smooth display of other people's screen area (updated every frame)
+    struct ViewState { CCPoint pos = {0.f, 0.f}; float w = 0.f, h = 0.f; bool init = false; };
+    std::unordered_map<std::string, ViewState> views;
+    Ref<CCDrawNode> viewOverlay;
+    // where other people are dragging objects to (the objects glide there)
+    std::unordered_map<std::string, CCPoint> moveTargets;
+    // show touches
+    struct TouchPt { int id = 0; float x = 0, y = 0; };
+    struct TouchSample { double t = 0; std::vector<TouchPt> pts; };
+    struct TouchGhost {
+        std::deque<TouchSample> q;
+        double offset = 0;
+        bool synced = false;
+        double lastArrival = 0;
+    };
+    std::unordered_map<std::string, TouchGhost> touchGhosts;
+    Ref<CCDrawNode> touchOverlay;
+    std::map<int, CCPoint> touchesDown; // my own fingers (screen coordinates)
+    std::vector<std::string> outTouches;
+    bool touchSendBusy = false;
+    bool touchWasActive = false;
+    double lastTouchSampleT = 0, lastTouchSendT = 0;
     bool presenceBusy = false;
     int presenceTick = 0;
     std::string lastPresenceKey;
@@ -486,6 +508,17 @@ public:
             if (g.label) g.label->removeFromParent();
         }
         ghosts.clear();
+        views.clear();
+        moveTargets.clear();
+        touchGhosts.clear();
+        touchesDown.clear();
+        outTouches.clear();
+        touchSendBusy = false;
+        touchWasActive = false;
+        if (viewOverlay) viewOverlay->removeFromParent();
+        viewOverlay = nullptr;
+        if (touchOverlay) touchOverlay->removeFromParent();
+        touchOverlay = nullptr;
         playSeq = -1;
         playPollBusy = false;
         playSendBusy = false;
@@ -564,8 +597,8 @@ public:
             for (auto const& [c, pr] : peers) {
                 if (pr.playing) anyPlaying = true;
             }
-            // keep up with the latest playtest data while nobody plays, so old samples are never replayed
-            if (!anyPlaying) playSeq = (int64_t)value["pseq"].asInt().unwrapOr(playSeq);
+            // start listening to live data from "now" on, so old samples are never replayed
+            if (playSeq < 0) playSeq = (int64_t)value["pseq"].asInt().unwrapOr(-1);
             this->redrawPeers();
         });
     }
@@ -864,34 +897,43 @@ public:
     }
 
     // draw other people's selections, their screen area and their icon inside the editor
+    // makes sure the drawing layers exist on the current editor layer (old ones are removed first)
+    void ensureOverlays(CCNode* layer) {
+        bool ok = overlay && overlay->getParent() == layer && viewOverlay && viewOverlay->getParent() == layer &&
+                  touchOverlay && touchOverlay->getParent() == layer;
+        if (ok) return;
+        if (overlay) overlay->removeFromParent();
+        if (viewOverlay) viewOverlay->removeFromParent();
+        if (touchOverlay) touchOverlay->removeFromParent();
+        for (auto& [k, l] : labels) {
+            if (l) l->removeFromParent();
+        }
+        for (auto& [k, ic] : icons) {
+            if (ic) ic->removeFromParent();
+        }
+        labels.clear();
+        icons.clear();
+        iconIds.clear();
+        overlay = CCDrawNode::create();
+        layer->addChild(overlay, 9999);
+        viewOverlay = CCDrawNode::create();
+        layer->addChild(viewOverlay, 9999);
+        touchOverlay = CCDrawNode::create();
+        layer->addChild(touchOverlay, 10002);
+    }
+
+    CCPoint shownView(std::string const& cid, Peer const& pr) {
+        auto it = views.find(cid);
+        return (it != views.end() && it->second.init) ? it->second.pos : pr.view;
+    }
+
+    // other people's selections (a few times per second)
     void redrawPeers() {
         auto editor = LevelEditorLayer::get();
         if (!active || !editor || !editor->m_objectLayer) return;
         auto layer = editor->m_objectLayer;
-        if (!overlay || overlay->getParent() != layer) {
-            overlay = CCDrawNode::create();
-            layer->addChild(overlay, 9999);
-            labels.clear();
-            icons.clear();
-            iconIds.clear();
-        }
+        this->ensureOverlays(layer);
         overlay->clear();
-
-        for (auto it = labels.begin(); it != labels.end();) {
-            if (!peers.contains(it->first)) {
-                if (it->second) it->second->removeFromParent();
-                it = labels.erase(it);
-            }
-            else ++it;
-        }
-        for (auto it = icons.begin(); it != icons.end();) {
-            if (!peers.contains(it->first)) {
-                if (it->second) it->second->removeFromParent();
-                iconIds.erase(it->first);
-                it = icons.erase(it);
-            }
-            else ++it;
-        }
         if (peers.empty()) return;
 
         // objects that really exist right now (protects against stale pointers)
@@ -908,7 +950,6 @@ public:
             // each person is drawn in their own player color
             ccColor4F col = {pr.c1.r / 255.f, pr.c1.g / 255.f, pr.c1.b / 255.f, 1.f};
             ccColor4F fill = {col.r * 0.18f, col.g * 0.18f, col.b * 0.18f, 0.18f}; // premultiplied
-
             for (auto const& oid : pr.sel) {
                 auto it = byId.find(oid);
                 if (it == byId.end() || !live.contains(it->second)) continue;
@@ -919,21 +960,65 @@ public:
                 };
                 overlay->drawPolygon(pts, 4, fill, 1.5f, col);
             }
+        }
+    }
 
+    // every frame: other people's screen area, icon and name. They glide instead of jumping,
+    // and they are hidden while that person is playtesting (only their playing icon shows then).
+    void drawPeerViews(float dt) {
+        auto editor = LevelEditorLayer::get();
+        if (!active || !editor || !editor->m_objectLayer) return;
+        auto layer = editor->m_objectLayer;
+        this->ensureOverlays(layer);
+        viewOverlay->clear();
+
+        for (auto it = views.begin(); it != views.end();) {
+            if (!peers.contains(it->first)) it = views.erase(it);
+            else ++it;
+        }
+        for (auto it = labels.begin(); it != labels.end();) {
+            if (!peers.contains(it->first)) {
+                if (it->second) it->second->removeFromParent();
+                it = labels.erase(it);
+            }
+            else ++it;
+        }
+        for (auto it = icons.begin(); it != icons.end();) {
+            if (!peers.contains(it->first)) {
+                if (it->second) it->second->removeFromParent();
+                iconIds.erase(it->first);
+                it = icons.erase(it);
+            }
+            else ++it;
+        }
+
+        float k = 1.f - std::exp(-dt * 8.f);
+        for (auto const& [cid, pr] : peers) {
             if (!pr.hasView) continue;
+            auto& v = views[cid];
+            if (!v.init || std::fabs(pr.view.x - v.pos.x) > 6000.f || std::fabs(pr.view.y - v.pos.y) > 6000.f) {
+                v.pos = pr.view; v.w = pr.w; v.h = pr.h; v.init = true;
+            }
+            else {
+                v.pos.x += (pr.view.x - v.pos.x) * k;
+                v.pos.y += (pr.view.y - v.pos.y) * k;
+                v.w += (pr.w - v.w) * k;
+                v.h += (pr.h - v.h) * k;
+            }
+
+            // while they playtest, show only their playing icon (with its name), not their screen
             if (pr.playing) {
-                // they are playtesting: only their running player (with the name above its head) is shown
-                auto lit = labels.find(cid);
-                if (lit != labels.end() && lit->second) lit->second->setVisible(false);
-                auto iit = icons.find(cid);
-                if (iit != icons.end() && iit->second) iit->second->setVisible(false);
+                auto ic = icons.find(cid);
+                if (ic != icons.end() && ic->second) ic->second->setVisible(false);
+                auto lb = labels.find(cid);
+                if (lb != labels.end() && lb->second) lb->second->setVisible(false);
                 continue;
             }
-            CCPoint c = pr.view;
+            CCPoint c = v.pos;
 
-            // their screen area (shrinks/grows when they zoom)
-            if (pr.w > 1.f && pr.h > 1.f) {
-                float hw = pr.w / 2, hh = pr.h / 2;
+            // their screen area (shrinks/grows when they zoom): white outline only
+            if (v.w > 1.f && v.h > 1.f) {
+                float hw = v.w / 2, hh = v.h / 2;
                 CCPoint rect[4] = {
                     ccp(c.x - hw, c.y - hh), ccp(c.x + hw, c.y - hh),
                     ccp(c.x + hw, c.y + hh), ccp(c.x - hw, c.y + hh)
@@ -941,7 +1026,7 @@ public:
                 ccColor4F white = {1.f, 1.f, 1.f, 1.f};
                 ccColor4F none = {0.f, 0.f, 0.f, 0.f};
                 float line = 1.5f / std::max(layer->getScale(), 0.1f); // same thickness at any zoom
-                overlay->drawPolygon(rect, 4, none, line, white);
+                viewOverlay->drawPolygon(rect, 4, none, line, white);
             }
 
             // their player icon at the center, 80% visible
@@ -952,10 +1037,10 @@ public:
                 iconIds[cid] = pr.icon;
                 ic->setCascadeOpacityEnabled(true);
                 layer->addChild(ic, 10000);
+                ic->setColor(pr.c1);
+                ic->setSecondColor(pr.c2);
+                ic->setOpacity(204);
             }
-            ic->setColor(pr.c1);
-            ic->setSecondColor(pr.c2);
-            ic->setOpacity(204);
             ic->setVisible(true);
             ic->setPosition(c);
 
@@ -966,11 +1051,11 @@ public:
                 lbl->setAnchorPoint(ccp(0.f, 1.f));
                 layer->addChild(lbl, 10001);
             }
-            lbl->setString(pr.name.c_str());
             lbl->setVisible(true);
-            lbl->setScale(0.35f * std::max(1.f, pr.w / 600.f));
-            if (pr.w > 1.f && pr.h > 1.f) {
-                lbl->setPosition(ccp(c.x - pr.w / 2 + 6.f, c.y + pr.h / 2 - 6.f));
+            lbl->setString(pr.name.c_str());
+            lbl->setScale(0.35f * std::max(1.f, v.w / 600.f));
+            if (v.w > 1.f && v.h > 1.f) {
+                lbl->setPosition(ccp(c.x - v.w / 2 + 6.f, c.y + v.h / 2 - 6.f));
             } else {
                 lbl->setPosition(ccp(c.x + 12.f, c.y + 24.f));
             }
@@ -1015,7 +1100,8 @@ public:
         for (auto const& [cid, pr] : peers) {
             if (!pr.hasView) continue;
             auto& item = hudItems[cid];
-            auto sp = layer->convertToWorldSpace(pr.view); // where they are on my screen
+            CCPoint pv = this->shownView(cid, pr);
+            auto sp = layer->convertToWorldSpace(pv); // where they are on my screen
 
             bool visible = sp.x > mL && sp.x < win.width - mR && sp.y > mB && sp.y < win.height - mT;
             if (visible) { // they are on my screen: the normal icon/area is shown instead
@@ -1054,7 +1140,7 @@ public:
             item.root->setPosition(rc + d * t);
 
             // distance in blocks (1 block = 30 units)
-            float dist = std::hypot(pr.view.x - myCenter.x, pr.view.y - myCenter.y) / 30.f;
+            float dist = std::hypot(pv.x - myCenter.x, pv.y - myCenter.y) / 30.f;
             item.label->setString(fmt::format("{}", (int)dist).c_str());
 
             // small arrow pointing at them
@@ -1112,6 +1198,158 @@ public:
         }
     }
 
+    // ---------- show touches ----------
+    static bool touchBlockedByUi() {
+        auto scene = CCDirector::get()->getRunningScene();
+        if (!scene || !scene->getChildren()) return false;
+        for (auto child : CCArrayExt<CCNode*>(scene->getChildren())) {
+            if (!child) continue;
+            if (typeinfo_cast<FLAlertLayer*>(child) || typeinfo_cast<EditorPauseLayer*>(child)) return true;
+        }
+        return false;
+    }
+
+    // my fingers -> the others (about 30 times per second while touching)
+    void sampleTouches() {
+        auto editor = LevelEditorLayer::get();
+        if (!active || !editor || !editor->m_objectLayer) {
+            outTouches.clear();
+            return;
+        }
+        auto layer = editor->m_objectLayer;
+        bool anyDown = !touchesDown.empty() && !amPlaying && !touchBlockedByUi();
+        double t = nowMs();
+        if ((anyDown || touchWasActive) && t - lastTouchSampleT >= 30.0) {
+            lastTouchSampleT = t;
+            std::string smp = fmt::format("{:.0f}", t);
+            if (anyDown) {
+                for (auto const& [id, loc] : touchesDown) {
+                    auto p = layer->convertToNodeSpace(loc); // where it is in the level
+                    smp += fmt::format(";{},{:.1f},{:.1f}", id, p.x, p.y);
+                }
+            }
+            outTouches.push_back(std::move(smp)); // an empty sample tells the others the finger lifted
+            touchWasActive = anyDown;
+            if (outTouches.size() > 300) outTouches.erase(outTouches.begin(), outTouches.begin() + 100);
+        }
+        if (t - lastTouchSendT >= 110.0 && !touchSendBusy && !outTouches.empty()) {
+            lastTouchSendT = t;
+            std::string data;
+            for (size_t i = 0; i < outTouches.size(); i++) {
+                if (i) data += "|";
+                data += outTouches[i];
+            }
+            outTouches.clear();
+            matjson::Value msg;
+            msg["type"] = "touch";
+            msg["data"] = data;
+            matjson::Value body;
+            body["room"] = room;
+            body["client"] = clientId;
+            body["msg"] = msg;
+            touchSendBusy = true;
+            async::spawn(
+                web::WebRequest().bodyJSON(body).post(this->baseUrl() + "/send"),
+                [this](web::WebResponse) { touchSendBusy = false; }
+            );
+        }
+    }
+
+    void ingestTouch(std::string const& cid, std::string const& data) {
+        auto& g = touchGhosts[cid];
+        for (auto const& str : splitChar(data, '|')) {
+            auto parts = splitChar(str, ';');
+            if (parts.empty() || parts[0].empty()) continue;
+            TouchSample ts;
+            ts.t = std::strtod(parts[0].c_str(), nullptr);
+            for (size_t i = 1; i < parts.size(); i++) {
+                auto f = splitChar(parts[i], ',');
+                if (f.size() < 3) continue;
+                TouchPt tp;
+                tp.id = std::atoi(f[0].c_str());
+                tp.x = std::strtof(f[1].c_str(), nullptr);
+                tp.y = std::strtof(f[2].c_str(), nullptr);
+                ts.pts.push_back(tp);
+            }
+            if (!g.q.empty() && ts.t <= g.q.back().t) continue;
+            g.q.push_back(std::move(ts));
+        }
+        while (g.q.size() > 300) g.q.pop_front();
+        g.lastArrival = nowMs();
+    }
+
+    // every frame: draw where the others touch, in their icon color
+    void updateTouches() {
+        auto editor = LevelEditorLayer::get();
+        if (!active || !editor || !editor->m_objectLayer) return;
+        auto layer = editor->m_objectLayer;
+        this->ensureOverlays(layer);
+        touchOverlay->clear();
+        double now = nowMs();
+        float sc = std::max(layer->getScale(), 0.1f);
+
+        for (auto it = touchGhosts.begin(); it != touchGhosts.end();) {
+            auto pit = peers.find(it->first);
+            if (pit == peers.end()) { it = touchGhosts.erase(it); continue; }
+            auto& g = it->second;
+            auto const& pr = pit->second;
+            if (pr.playing || g.q.empty() || now - g.lastArrival > 800.0) {
+                g.synced = false;
+                if (pr.playing) g.q.clear();
+                ++it;
+                continue;
+            }
+            double target = g.q.back().t - 140.0; // a little behind, so it moves smoothly
+            if (!g.synced) { g.offset = now - target; g.synced = true; }
+            else g.offset += ((now - target) - g.offset) * 0.03;
+            double rt = now - g.offset;
+            while (g.q.size() >= 3 && g.q[1].t <= rt) g.q.pop_front();
+            auto const& a = g.q[0];
+            TouchSample const* b = g.q.size() > 1 ? &g.q[1] : nullptr;
+            float u = 0.f;
+            if (b && b->t > a.t) u = (float)std::min(1.0, std::max(0.0, (rt - a.t) / (b->t - a.t)));
+
+            ccColor4F in = {pr.c1.r / 255.f * 0.6f, pr.c1.g / 255.f * 0.6f, pr.c1.b / 255.f * 0.6f, 0.6f}; // premultiplied
+            ccColor4F out = {pr.c1.r / 255.f * 0.25f, pr.c1.g / 255.f * 0.25f, pr.c1.b / 255.f * 0.25f, 0.25f};
+            for (auto const& pt : a.pts) {
+                float x = pt.x, y = pt.y;
+                if (b) {
+                    for (auto const& q : b->pts) {
+                        if (q.id == pt.id) { x = pt.x + (q.x - pt.x) * u; y = pt.y + (q.y - pt.y) * u; break; }
+                    }
+                }
+                touchOverlay->drawDot(ccp(x, y), 24.f / sc, out);
+                touchOverlay->drawDot(ccp(x, y), 14.f / sc, in);
+            }
+            ++it;
+        }
+    }
+
+    // other people's drags: objects glide to where they were moved
+    void updateMoves(float dt) {
+        if (moveTargets.empty()) return;
+        auto editor = LevelEditorLayer::get();
+        if (!active || !editor || !editor->m_editorUI) return;
+        if ((int)editor->m_playbackMode != 0) { moveTargets.clear(); return; }
+        float k = 1.f - std::exp(-dt * 14.f);
+        for (auto it = moveTargets.begin(); it != moveTargets.end();) {
+            auto oit = byId.find(it->first);
+            if (oit == byId.end()) { it = moveTargets.erase(it); continue; }
+            auto obj = oit->second;
+            CCPoint delta = it->second - obj->getPosition();
+            bool done = std::fabs(delta.x) < 0.2f && std::fabs(delta.y) < 0.2f;
+            CCPoint step = done ? delta : delta * k;
+            applying = true;
+            editor->m_editorUI->moveObject(obj, step);
+            applying = false;
+            if (done) {
+                lastSent[it->first] = withSemicolon(obj->getSaveString(editor));
+                it = moveTargets.erase(it);
+            }
+            else ++it;
+        }
+    }
+
     // ---------- someone else's playtest -> me ----------
     void ingestPlay(std::string const& cid, std::string const& data) {
         auto& g = ghosts[cid];
@@ -1135,11 +1373,6 @@ public:
 
     void pollPlay() {
         if (!active || playPollBusy || playSeq < 0) return;
-        bool any = false;
-        for (auto const& [c, pr] : peers) {
-            if (pr.playing) any = true;
-        }
-        if (!any) return;
         playPollBusy = true;
         auto url = fmt::format("{}/play?room={}&client={}&since={}", baseUrl(), room, clientId, playSeq);
         async::spawn(web::WebRequest().get(url), [this](web::WebResponse res) {
@@ -1151,9 +1384,10 @@ public:
             auto arr = value["play"];
             if (arr.isArray()) {
                 for (size_t i = 0; i < arr.size(); i++) {
-                    this->ingestPlay(
-                        arr[i]["client"].asString().unwrapOr(""), arr[i]["data"].asString().unwrapOr("")
-                    );
+                    auto cid = arr[i]["client"].asString().unwrapOr("");
+                    auto dat = arr[i]["data"].asString().unwrapOr("");
+                    if (arr[i]["kind"].asString().unwrapOr("play") == "touch") this->ingestTouch(cid, dat);
+                    else this->ingestPlay(cid, dat);
                 }
             }
             playSeq = (int64_t)value["seq"].asInt().unwrapOr(playSeq);
@@ -1200,14 +1434,6 @@ public:
         if (!active || !editor || !editor->m_objectLayer) return;
         auto layer = editor->m_objectLayer;
         double now = nowMs();
-
-        bool iPlay = (int)editor->m_playbackMode != 0;
-        if (overlay) overlay->setVisible(!iPlay);
-        if (hud) hud->setVisible(!iPlay);
-        if (iPlay) {
-            for (auto& [k, ic] : icons) if (ic) ic->setVisible(false);
-            for (auto& [k, lb] : labels) if (lb) lb->setVisible(false);
-        }
 
         for (auto it = ghosts.begin(); it != ghosts.end();) {
             auto& g = it->second;
@@ -1373,7 +1599,6 @@ public:
         if (auto ed = LevelEditorLayer::get()) {
             if ((int)ed->m_playbackMode != 0) { // preview running: colors/objects move by themselves
                 baselineSettings = true;
-                this->checkPresence(); // still tell the others that I am playing
                 return;
             }
             if (baselineSettings) {
@@ -1386,7 +1611,6 @@ public:
         if (!active || !editor || !editor->m_editorUI || !editor->m_objects) return;
         auto ui = editor->m_editorUI;
 
-        this->checkPresence();
         this->redrawPeers();
 
         std::vector<GameObject*> check;
@@ -1558,10 +1782,7 @@ public:
                 if (!editor->m_objects || !editor->m_objects->containsObject(obj)) continue;
                 auto delta = targets[i] - obj->getPosition();
                 if (std::fabs(delta.x) < 0.01f && std::fabs(delta.y) < 0.01f) continue;
-                applying = true;
-                editor->m_editorUI->moveObject(obj, delta);
-                applying = false;
-                lastSent[ids[i]] = withSemicolon(obj->getSaveString(editor));
+                moveTargets[ids[i]] = targets[i]; // updateMoves() glides the object there
                 pending.erase(ids[i]);
             }
         }
@@ -1617,6 +1838,47 @@ public:
     }
 };
 
+// Watches my own fingers without taking the touches away from the editor.
+class TouchTracker : public CCLayer {
+public:
+    static TouchTracker* create() {
+        auto ret = new TouchTracker();
+        if (ret->init()) {
+            ret->autorelease();
+            return ret;
+        }
+        delete ret;
+        return nullptr;
+    }
+
+    bool init() {
+        if (!CCLayer::init()) return false;
+        this->setTouchMode(kCCTouchesOneByOne);
+        this->setTouchEnabled(true);
+        return true;
+    }
+
+    void registerWithTouchDispatcher() override {
+        CCTouchDispatcher::get()->addTargetedDelegate(this, -550, false);
+    }
+
+    bool ccTouchBegan(CCTouch* touch, CCEvent*) override {
+        auto& c = CollabClient::get();
+        if (!c.active) return false;
+        c.touchesDown[touch->getID()] = touch->getLocation();
+        return true; // not swallowed: the editor still gets the touch
+    }
+    void ccTouchMoved(CCTouch* touch, CCEvent*) override {
+        CollabClient::get().touchesDown[touch->getID()] = touch->getLocation();
+    }
+    void ccTouchEnded(CCTouch* touch, CCEvent*) override {
+        CollabClient::get().touchesDown.erase(touch->getID());
+    }
+    void ccTouchCancelled(CCTouch* touch, CCEvent*) override {
+        CollabClient::get().touchesDown.erase(touch->getID());
+    }
+};
+
 // A tiny node that lives in the editor scene and polls on a timer.
 // When you leave the editor, the scene (and this node) disappears.
 class CollabPoller : public CCNode {
@@ -1627,9 +1889,9 @@ public:
         auto ret = new CollabPoller();
         if (ret->init()) {
             ret->autorelease();
-            ret->schedule(schedule_selector(CollabPoller::tick), 0.4f);
+            ret->schedule(schedule_selector(CollabPoller::tick), 0.25f);
+            ret->schedule(schedule_selector(CollabPoller::presTick), 0.15f);
             ret->schedule(schedule_selector(CollabPoller::editTick), 0.3f);
-            ret->schedule(schedule_selector(CollabPoller::hudTick), 0.05f);
             ret->schedule(schedule_selector(CollabPoller::playTick), 0.1f);
             ret->scheduleUpdate();
             return ret;
@@ -1650,15 +1912,24 @@ public:
         CollabClient::get().updateHud();
     }
 
+    void presTick(float) {
+        CollabClient::get().checkPresence();
+    }
+
     void playTick(float) {
         CollabClient::get().pollPlay();
     }
 
     // every frame: send my playtest, show theirs
-    void update(float) override {
+    void update(float dt) override {
         auto& c = CollabClient::get();
         c.samplePlayers();
         c.updateGhosts();
+        c.drawPeerViews(dt);
+        c.updateHud();
+        c.sampleTouches();
+        c.updateTouches();
+        c.updateMoves(dt);
     }
 
     // Going to a playtest only pauses this node, the session continues afterwards.
@@ -1697,6 +1968,12 @@ void CollabClient::start(std::string const& code) {
 
     std::random_device rd;
     clientId = fmt::format("{:08x}", rd());
+
+    if (auto oldT = scene->getChildByID("collab-touch"_spr)) oldT->removeFromParent();
+    if (auto tracker = TouchTracker::create()) {
+        tracker->setID("collab-touch"_spr);
+        scene->addChild(tracker, 99999);
+    }
 
     auto poller = CollabPoller::create();
     poller->mySession = session;
