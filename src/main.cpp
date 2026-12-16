@@ -18,6 +18,9 @@
 #include <chrono>
 #include <algorithm>
 #include <cstring>
+#include <ctime>
+#include <functional>
+#include <map>
 #include <fmod.hpp>
 
 using namespace geode::prelude;
@@ -93,6 +96,11 @@ static ccColor4F peerColor(std::string const& id) {
 static double nowMs() {
     using namespace std::chrono;
     return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
+
+static int64_t epochMs() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
 }
 
 static std::vector<std::string> splitChar(std::string const& str, char sep) {
@@ -234,11 +242,59 @@ public:
         std::vector<uint8_t> pcm; // voice message: 16 kHz mono 16-bit
         float dur = 0.f;
         int idx = 0;              // position in chatLog
+        std::string cid;          // who sent it (client id) + its number: used for "Seen"
+        int n = 0;
+        int64_t ts = 0;           // when it was sent (ms since 1970, sender's clock)
+        std::string replyName;    // the message this one answers
+        std::string replyText;
     };
     std::vector<ChatMsg> chatLog;
+    int chatCounter = 0;
+    std::map<std::string, int> seenBy;              // friend -> highest number of MY messages they saw
+    std::unordered_map<std::string, int> seenSent;  // sender id -> highest number I told them I saw
+    void onSeenChanged(); // defined after the chat window class
+
+    void resetChat() {
+        chatLog.clear();
+        seenBy.clear();
+        seenSent.clear();
+        chatCounter = 0;
+    }
+
+    std::vector<std::string> readersOf(int n) const {
+        std::vector<std::string> out;
+        for (auto const& [name, upto] : seenBy) {
+            if (upto >= n) out.push_back(name);
+        }
+        return out;
+    }
+
+    // tell the others which of their messages I have now read
+    void sendSeenIfNeeded() {
+        if (!active) return;
+        std::map<std::string, int> top;
+        for (auto const& m : chatLog) {
+            if (m.mine || m.cid.empty()) continue;
+            top[m.cid] = std::max(top[m.cid], m.n);
+        }
+        bool changed = false;
+        std::string enc;
+        for (auto const& [cid, n] : top) {
+            if (seenSent[cid] < n) changed = true;
+            if (!enc.empty()) enc += ",";
+            enc += cid + ":" + std::to_string(n);
+        }
+        if (!changed) return;
+        for (auto const& [cid, n] : top) seenSent[cid] = n;
+        matjson::Value m;
+        m["type"] = "chatseen";
+        m["name"] = myName();
+        m["seen"] = enc;
+        this->sendMsg(m);
+    }
     void pushChat(ChatMsg m); // defined after the chat window class
 
-    ChatMsg makeMyChat() {
+    ChatMsg makeMyChat(std::string const& replyName = "", std::string const& replyText = "") {
         auto gm = GameManager::get();
         ChatMsg cm;
         cm.name = myName();
@@ -247,6 +303,11 @@ public:
         cm.c2 = gm->colorForIdx(gm->getPlayerColor2());
         cm.mine = true;
         cm.idx = (int)chatLog.size();
+        cm.cid = clientId;
+        cm.n = ++chatCounter;
+        cm.ts = epochMs();
+        cm.replyName = replyName;
+        cm.replyText = replyText;
         return cm;
     }
 
@@ -258,20 +319,27 @@ public:
         m["icon"] = cm.icon;
         m["r1"] = (int)cm.c1.r; m["g1"] = (int)cm.c1.g; m["b1"] = (int)cm.c1.b;
         m["r2"] = (int)cm.c2.r; m["g2"] = (int)cm.c2.g; m["b2"] = (int)cm.c2.b;
+        m["cid"] = cm.cid;
+        m["n"] = cm.n;
+        m["ts"] = (double)cm.ts;
+        if (!cm.replyName.empty() || !cm.replyText.empty()) {
+            m["rname"] = cm.replyName;
+            m["rtext"] = cm.replyText;
+        }
         return m;
     }
 
-    void sendChat(std::string const& text) {
+    void sendChat(std::string const& text, std::string const& replyName = "", std::string const& replyText = "") {
         if (!active || text.empty()) return;
-        auto cm = this->makeMyChat();
+        auto cm = this->makeMyChat(replyName, replyText);
         cm.text = text;
         this->sendMsg(this->chatJson(cm));
         chatLog.push_back(std::move(cm));
     }
 
-    void sendVoice(std::vector<uint8_t> const& pcm) {
+    void sendVoice(std::vector<uint8_t> const& pcm, std::string const& replyName = "", std::string const& replyText = "") {
         if (!active || pcm.empty()) return;
-        auto cm = this->makeMyChat();
+        auto cm = this->makeMyChat(replyName, replyText);
         cm.pcm = pcm;
         cm.dur = pcm.size() / 32000.f;
         auto m = this->chatJson(cm);
@@ -394,7 +462,7 @@ public:
         outbox.clear();
         sending = false;
         peers.clear();
-        chatLog.clear();
+        this->resetChat();
         presenceBusy = false;
         lastPresenceKey.clear();
         if (overlay) overlay->removeFromParent();
@@ -1383,6 +1451,13 @@ public:
                 m.dur = m.pcm.size() / 32000.f;
             }
             if (m.text.empty() && m.pcm.empty()) return;
+            m.cid = msg["cid"].asString().unwrapOr("");
+            m.n = (int)msg["n"].asInt().unwrapOr(0);
+            m.ts = (int64_t)msg["ts"].asDouble().unwrapOr(0.0);
+            if (m.ts <= 0) m.ts = epochMs();
+            m.replyName = msg["rname"].asString().unwrapOr("");
+            m.replyText = msg["rtext"].asString().unwrapOr("");
+            if (m.replyText.size() > 200) m.replyText.resize(200);
             m.icon = (int)msg["icon"].asInt().unwrapOr(1);
             m.c1 = ccColor3B{
                 (GLubyte)msg["r1"].asInt().unwrapOr(255), (GLubyte)msg["g1"].asInt().unwrapOr(255),
@@ -1393,6 +1468,17 @@ public:
                 (GLubyte)msg["b2"].asInt().unwrapOr(255)
             };
             this->pushChat(std::move(m));
+        }
+        else if (type == "chatseen") {
+            auto who = msg["name"].asString().unwrapOr("Friend");
+            for (auto const& part : splitIds(msg["seen"].asString().unwrapOr(""))) {
+                auto colon = part.find(':');
+                if (colon == std::string::npos) continue;
+                if (part.substr(0, colon) != clientId) continue; // about someone else's messages
+                int n = std::atoi(part.c_str() + colon + 1);
+                if (n > seenBy[who]) seenBy[who] = n;
+            }
+            this->onSeenChanged();
         }
         else if (type == "ping") {
             auto text = msg["text"].asString().unwrapOr("hello");
@@ -1586,7 +1672,7 @@ void CollabClient::start(std::string const& code) {
     outbox.clear();
     sending = false;
     attempts = 0;
-    chatLog.clear();
+    this->resetChat();
     settingsTick = 0;
     lastSettings = settingsSnapshot(LevelEditorLayer::get());
     active = true;
@@ -1800,6 +1886,13 @@ static void drawMic(CCDrawNode* d, CCPoint c, ccColor4F col) {
     d->drawSegment(CCPoint(c.x - 2.8f, c.y - 6.f), CCPoint(c.x + 2.8f, c.y - 6.f), 0.8f, col);
 }
 
+// a small "reply" arrow pointing left
+static void drawReplyArrow(CCDrawNode* d, CCPoint c, ccColor4F col) {
+    d->drawSegment(CCPoint(c.x - 6.f, c.y), CCPoint(c.x + 6.f, c.y), 1.2f, col);
+    d->drawSegment(CCPoint(c.x - 6.f, c.y), CCPoint(c.x - 1.5f, c.y + 4.5f), 1.2f, col);
+    d->drawSegment(CCPoint(c.x - 6.f, c.y), CCPoint(c.x - 1.5f, c.y - 4.5f), 1.2f, col);
+}
+
 // play triangle or pause bars
 static void drawPlayGlyph(CCDrawNode* d, CCPoint c, bool playing, ccColor4F col) {
     d->clear();
@@ -1855,18 +1948,98 @@ static std::string clockText(float seconds) {
     return fmt::format("{}:{:02}", s / 60, s % 60);
 }
 
+// "2:14 PM", or "Dec 15, 2:14 PM" for another day (shown in your own time zone)
+static std::string chatTime(int64_t tsMs) {
+    std::time_t t = (std::time_t)(tsMs / 1000);
+    std::time_t nowT = std::time(nullptr);
+    std::tm tmv{}, nowTm{};
+#ifdef GEODE_IS_WINDOWS
+    localtime_s(&tmv, &t);
+    localtime_s(&nowTm, &nowT);
+#else
+    localtime_r(&t, &tmv);
+    localtime_r(&nowT, &nowTm);
+#endif
+    int h = tmv.tm_hour % 12;
+    if (h == 0) h = 12;
+    std::string out = fmt::format("{}:{:02} {}", h, tmv.tm_min, tmv.tm_hour >= 12 ? "PM" : "AM");
+    if (tmv.tm_yday != nowTm.tm_yday || tmv.tm_year != nowTm.tm_year) {
+        char buf[32];
+        std::strftime(buf, sizeof(buf), "%b %d, ", &tmv);
+        out = std::string(buf) + out;
+    }
+    return out;
+}
+
+// a short one-line version of a message, for the "replying to" quote
+static std::string snippetOf(std::string s, size_t maxLen = 60) {
+    for (auto& ch : s) if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
+    if (s.size() <= maxLen) return s;
+    size_t n = maxLen;
+    while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) n--;
+    return s.substr(0, n) + "...";
+}
+
+// Watches touches on the message list without taking them away from the list,
+// so a sideways swipe on a message can be noticed while up/down still scrolls.
+class SwipeObserver : public CCLayer {
+public:
+    std::function<bool(CCPoint)> onBegan;
+    std::function<void(CCPoint)> onMoved;
+    std::function<void(bool)> onEnded; // true = cancelled
+
+    static SwipeObserver* create() {
+        auto ret = new SwipeObserver();
+        if (ret->init()) {
+            ret->autorelease();
+            return ret;
+        }
+        delete ret;
+        return nullptr;
+    }
+
+    bool init() {
+        if (!CCLayer::init()) return false;
+        this->setTouchMode(kCCTouchesOneByOne);
+        this->setTouchEnabled(true);
+        return true;
+    }
+
+    void registerWithTouchDispatcher() override {
+        CCTouchDispatcher::get()->addTargetedDelegate(this, -540, false);
+    }
+
+    bool ccTouchBegan(CCTouch* touch, CCEvent*) override {
+        return onBegan ? onBegan(touch->getLocation()) : false;
+    }
+    void ccTouchMoved(CCTouch* touch, CCEvent*) override {
+        if (onMoved) onMoved(touch->getLocation());
+    }
+    void ccTouchEnded(CCTouch*, CCEvent*) override {
+        if (onEnded) onEnded(false);
+    }
+    void ccTouchCancelled(CCTouch*, CCEvent*) override {
+        if (onEnded) onEnded(true);
+    }
+};
+
 class ChatPopup : public Popup {
 protected:
     inline static ChatPopup* s_open = nullptr;
 
     static constexpr int REC_RATE = 16000;
     static constexpr int REC_MAX_SEC = 15;
+    static constexpr float FOOTER_H = 11.f;
 
     TextInput* m_input = nullptr;
     ScrollLayer* m_scroll = nullptr;
     CCLabelBMFont* m_empty = nullptr;
     bool m_closing = false;
     float m_listW = 0.f, m_listH = 0.f;
+
+    // keeping the window above the on-screen keyboard
+    float m_baseY = 0.f;
+    bool m_baseSet = false;
 
     // voice recording
     CCNode* m_micIdle = nullptr;
@@ -1882,6 +2055,30 @@ protected:
     int m_playIdx = -1;
     struct Glyph { Ref<CCDrawNode> node; bool mine = false; };
     std::unordered_map<int, Glyph> m_glyphs;
+
+    // rows (for swiping) and the time / seen labels under the bubbles
+    struct RowRef {
+        Ref<CCNode> row;
+        Ref<CCNode> inner;
+        Ref<CCDrawNode> arrow;
+        float h = 0.f;
+        int idx = 0;
+    };
+    std::vector<RowRef> m_rows;
+    std::unordered_map<int, Ref<CCLabelBMFont>> m_footers;
+    std::unordered_map<int, std::string> m_times;
+
+    // swipe to reply
+    int m_swRow = -1;
+    CCPoint m_swStart;
+    bool m_swEngaged = false;
+    float m_swDx = 0.f;
+    int m_replyIdx = -1;
+    CCNode* m_replyBar = nullptr;
+    CCMenuItemSpriteExtra* m_replyCancel = nullptr;
+    CCLabelBMFont* m_replyTitle = nullptr;
+    CCLabelBMFont* m_replyText = nullptr;
+    Ref<CCNode> m_spacer; // keeps the last message above the reply bar
 
     bool init() {
         auto win = CCDirector::get()->getWinSize();
@@ -1943,6 +2140,39 @@ protected:
         m_empty->setPosition({W / 2.f, H / 2.f});
         m_mainLayer->addChild(m_empty);
 
+        // "replying to ..." bar, sits right above the message box
+        m_replyBar = CCNode::create();
+        m_replyBar->setContentSize({m_listW, 26.f});
+        m_replyBar->setPosition({8.f, 60.f});
+        m_replyBar->addChild(CCLayerColor::create(ccColor4B{248, 248, 248, 255}, m_listW, 26.f), -1);
+        m_replyBar->addChild(CCLayerColor::create(ccColor4B{225, 225, 225, 255}, m_listW, 1.f), 0);
+        auto accent = roundBox(3.f, 18.f, 1.5f, ccc4f(0.12f, 0.55f, 1.f, 1.f));
+        accent->setPosition({6.f, 4.f});
+        m_replyBar->addChild(accent);
+        m_replyTitle = CCLabelBMFont::create("Replying", "chatFont.fnt");
+        m_replyTitle->setColor({30, 110, 200});
+        m_replyTitle->setScale(0.45f);
+        m_replyTitle->setAnchorPoint({0.f, 0.5f});
+        m_replyTitle->setPosition({15.f, 18.f});
+        m_replyBar->addChild(m_replyTitle);
+        m_replyText = CCLabelBMFont::create("", "chatFont.fnt");
+        m_replyText->setColor({110, 110, 110});
+        m_replyText->setScale(0.45f);
+        m_replyText->setAnchorPoint({0.f, 0.5f});
+        m_replyText->setPosition({15.f, 7.f});
+        m_replyBar->addChild(m_replyText);
+        m_replyBar->setVisible(false);
+        m_mainLayer->addChild(m_replyBar, 3);
+
+        auto cancelLook = CCNode::create();
+        cancelLook->setContentSize({22.f, 22.f});
+        auto cancelX = CCDrawNode::create();
+        drawCross(cancelX, {11.f, 11.f}, 4.5f, 1.1f, ccc4f(0.4f, 0.4f, 0.4f, 1.f));
+        cancelLook->addChild(cancelX);
+        m_replyCancel = CCMenuItemSpriteExtra::create(cancelLook, this, menu_selector(ChatPopup::onCancelReply));
+        m_replyCancel->setVisible(false);
+        m_buttonMenu->addChildAtPosition(m_replyCancel, Anchor::BottomLeft, {8.f + m_listW - 16.f, 60.f + 13.f});
+
         // bottom row: mic | message box | send
         float rowY = 30.f;
         float inputX = 8.f + 34.f + 6.f;
@@ -1970,9 +2200,14 @@ protected:
 
         m_input = TextInput::create(CCSize{inputW, inputH}, "Message", "chatFont.fnt");
         m_input->setMaxCharCount(200);
+        m_input->setFontScale(0.85f);
+        m_input->setPlaceholderScale(0.8f);
         m_input->setTextColor(ccColor4B{0, 0, 0, 255});
         m_input->setPlaceholderColor(ccColor4B{90, 90, 90, 255});
         m_input->setEnterCallback([this](std::string const&) { this->onSend(nullptr); });
+        // the on-screen keyboard would cover the box: lift the whole window above it
+        m_input->setKeyboardOffsetCallback([this](float offset) { this->liftWindow(std::max(0.f, offset) + 6.f); });
+        m_input->setKeyboardHideCallback([this]() { this->liftWindow(0.f); });
         m_mainLayer->addChildAtPosition(m_input, Anchor::BottomLeft, {inputX + inputW / 2.f, rowY});
 
         // shown instead of the message box while recording
@@ -2005,13 +2240,39 @@ protected:
         auto exitBtn = CCMenuItemSpriteExtra::create(pill, this, menu_selector(ChatPopup::onExit));
         m_buttonMenu->addChildAtPosition(exitBtn, Anchor::Right, {23.f, 0.f});
 
+        // swipe-to-reply watcher on top of the list
+        auto obs = SwipeObserver::create();
+        obs->onBegan = [this](CCPoint p) { return this->swipeBegan(p); };
+        obs->onMoved = [this](CCPoint p) { this->swipeMoved(p); };
+        obs->onEnded = [this](bool cancelled) { this->swipeEnded(cancelled); };
+        m_mainLayer->addChild(obs);
+
         // everything that was said before the window opened
         for (auto const& m : CollabClient::get().chatLog) this->addMessage(m);
+        this->refreshSeen();
 
         this->schedule(schedule_selector(ChatPopup::tick), 0.1f);
         handleTouchPriority(this);
         s_open = this;
+
+        // opening the window means you read what is there
+        CollabClient::get().sendSeenIfNeeded();
         return true;
+    }
+
+    // ---------------- keyboard
+    void liftWindow(float offset) {
+        if (m_closing) return;
+        if (!m_baseSet) {
+            m_baseY = m_mainLayer->getPositionY();
+            m_baseSet = true;
+        }
+        m_mainLayer->stopActionByTag(77);
+        auto move = CCEaseOut::create(
+            CCMoveTo::create(0.15f, CCPoint(m_mainLayer->getPositionX(), m_baseY + offset)), 2.f
+        );
+        move->setTag(77);
+        m_mainLayer->runAction(move);
     }
 
     // ---------------- rows
@@ -2019,58 +2280,143 @@ protected:
         return m.pcm.empty() ? this->makeTextRow(m) : this->makeVoiceRow(m);
     }
 
-    void addAvatarAndName(CCNode* row, CollabClient::ChatMsg const& m, float bx, float bubbleTop, float rowH) {
+    // a row = the row node (placed by the list) + an inner node (slides when swiped)
+    void registerRow(CollabClient::ChatMsg const& m, CCNode* row, CCNode* inner, float rowH) {
+        auto arrow = CCDrawNode::create();
+        drawReplyArrow(arrow, {16.f, rowH / 2.f}, ccc4f(0.45f, 0.45f, 0.45f, 1.f));
+        arrow->setVisible(false);
+        row->addChild(arrow, 0);
+        RowRef r;
+        r.row = Ref<CCNode>(row);
+        r.inner = Ref<CCNode>(inner);
+        r.arrow = Ref<CCDrawNode>(arrow);
+        r.h = rowH;
+        r.idx = m.idx;
+        m_rows.push_back(std::move(r));
+    }
+
+    void addFooter(CCNode* inner, CollabClient::ChatMsg const& m, float bx, float bw) {
+        auto timeStr = chatTime(m.ts);
+        auto foot = CCLabelBMFont::create(timeStr.c_str(), "chatFont.fnt");
+        foot->setScale(0.42f);
+        foot->setColor({140, 140, 140});
+        foot->setAnchorPoint({m.mine ? 1.f : 0.f, 0.5f});
+        foot->setPosition({m.mine ? bx + bw - 3.f : bx + 3.f, FOOTER_H / 2.f + 1.f});
+        inner->addChild(foot);
+        m_footers[m.idx] = Ref<CCLabelBMFont>(foot);
+        m_times[m.idx] = timeStr;
+    }
+
+    void addAvatarAndName(CCNode* inner, CollabClient::ChatMsg const& m, float bx, float bubbleTop, float rowH) {
         auto name = CCLabelBMFont::create(m.name.c_str(), "chatFont.fnt");
         name->setScale(0.5f);
         name->setColor({110, 110, 110});
         name->setAnchorPoint({0.f, 0.5f});
         name->setPosition({bx + 2.f, bubbleTop + 7.f});
-        row->addChild(name);
+        inner->addChild(name);
 
         auto sp = SimplePlayer::create(m.icon);
         sp->setColor(m.c1);
         sp->setSecondColor(m.c2);
         sp->setScale(0.62f);
         sp->setPosition({19.f, rowH - 17.f});
-        row->addChild(sp);
+        inner->addChild(sp);
+    }
+
+    // the quoted message at the top of a bubble (22 units high)
+    CCNode* makeQuote(CollabClient::ChatMsg const& m, float maxW, float& outW) {
+        auto node = CCNode::create();
+        auto nameLbl = CCLabelBMFont::create(m.replyName.c_str(), "chatFont.fnt");
+        nameLbl->setScale(0.42f);
+        nameLbl->setAnchorPoint({0.f, 0.5f});
+        nameLbl->limitLabelWidth(maxW - 8.f, 0.42f, 0.2f);
+        auto textLbl = CCLabelBMFont::create(m.replyText.c_str(), "chatFont.fnt");
+        textLbl->setScale(0.45f);
+        textLbl->setAnchorPoint({0.f, 0.5f});
+        textLbl->limitLabelWidth(maxW - 8.f, 0.45f, 0.2f);
+        if (m.mine) {
+            nameLbl->setColor({255, 255, 255});
+            textLbl->setColor({225, 238, 255});
+        } else {
+            nameLbl->setColor({30, 110, 200});
+            textLbl->setColor({95, 95, 95});
+        }
+        float w = std::max(nameLbl->getScaledContentSize().width, textLbl->getScaledContentSize().width);
+        auto bar = roundBox(2.5f, 22.f, 1.2f, m.mine ? ccc4f(1.f, 1.f, 1.f, 1.f) : ccc4f(0.12f, 0.55f, 1.f, 1.f));
+        node->addChild(bar);
+        nameLbl->setPosition({7.f, 15.f});
+        textLbl->setPosition({7.f, 5.f});
+        node->addChild(nameLbl);
+        node->addChild(textLbl);
+        outW = w + 7.f;
+        node->setContentSize({outW, 22.f});
+        return node;
     }
 
     CCNode* makeTextRow(CollabClient::ChatMsg const& m) {
         const float s = 0.58f, padX = 10.f, padY = 7.f;
-        auto wrapped = wrapChat(m.text, m_listW * 0.55f, s);
+        float maxTextW = m_listW * 0.55f;
+        auto wrapped = wrapChat(m.text, maxTextW, s);
         auto lbl = CCLabelBMFont::create(wrapped.c_str(), "chatFont.fnt");
         lbl->setScale(s);
         lbl->setColor(m.mine ? ccColor3B{255, 255, 255} : ccColor3B{0, 0, 0});
         float tw = lbl->getContentSize().width * s;
         float th = lbl->getContentSize().height * s;
-        float bw = tw + padX * 2.f;
-        float bh = th + padY * 2.f;
+
+        bool hasQuote = !m.replyName.empty() || !m.replyText.empty();
+        float qw = 0.f;
+        CCNode* quote = hasQuote ? this->makeQuote(m, maxTextW, qw) : nullptr;
+
+        float bw = std::max(tw, qw) + padX * 2.f;
+        float bh = padY + th + padY + (hasQuote ? 26.f : 0.f);
         float nameH = m.mine ? 0.f : 12.f;
-        float rowH = bh + nameH + 4.f;
+        float rowH = bh + nameH + FOOTER_H + 4.f;
+        float y0 = FOOTER_H + 2.f; // bottom of the bubble
 
         auto row = CCNode::create();
         row->setContentSize({m_listW, rowH});
+        auto inner = CCNode::create();
+        inner->setContentSize({m_listW, rowH});
+        row->addChild(inner, 1);
 
         float bx = m.mine ? m_listW - bw - 6.f : 38.f;
         auto bubble = roundBox(
             bw, bh, 12.f,
             m.mine ? ccc4f(0.12f, 0.55f, 1.f, 1.f) : ccc4f(0.93f, 0.93f, 0.93f, 1.f)
         );
-        bubble->setPosition({bx, 2.f});
-        row->addChild(bubble);
-        lbl->setPosition({bx + bw / 2.f, 2.f + bh / 2.f});
-        row->addChild(lbl);
+        bubble->setPosition({bx, y0});
+        inner->addChild(bubble);
+        lbl->setPosition({bx + bw / 2.f, y0 + padY + th / 2.f});
+        inner->addChild(lbl);
+        if (quote) {
+            quote->setPosition({bx + padX, y0 + padY + th + 4.f});
+            inner->addChild(quote);
+        }
 
-        if (!m.mine) this->addAvatarAndName(row, m, bx, 2.f + bh, rowH);
+        if (!m.mine) this->addAvatarAndName(inner, m, bx, y0 + bh, rowH);
+        this->addFooter(inner, m, bx, bw);
+        this->registerRow(m, row, inner, rowH);
         return row;
     }
 
     CCNode* makeVoiceRow(CollabClient::ChatMsg const& m) {
-        const float bw = 160.f, bh = 34.f;
+        bool hasQuote = !m.replyName.empty() || !m.replyText.empty();
+        float qw = 0.f;
+        CCNode* quote = hasQuote ? this->makeQuote(m, 150.f, qw) : nullptr;
+
+        const float baseH = 34.f;
+        float bw = std::max(160.f, qw + 20.f);
+        float bh = baseH + (hasQuote ? 28.f : 0.f);
         float nameH = m.mine ? 0.f : 12.f;
-        float rowH = bh + nameH + 4.f;
+        float rowH = bh + nameH + FOOTER_H + 4.f;
+        float y0 = FOOTER_H + 2.f;
+        float cy = y0 + baseH / 2.f; // middle of the play / waveform line
+
         auto row = CCNode::create();
         row->setContentSize({m_listW, rowH});
+        auto inner = CCNode::create();
+        inner->setContentSize({m_listW, rowH});
+        row->addChild(inner, 1);
 
         float bx = m.mine ? m_listW - bw - 6.f : 38.f;
         auto fg = m.mine ? ccc4f(1.f, 1.f, 1.f, 1.f) : ccc4f(0.1f, 0.1f, 0.1f, 1.f);
@@ -2078,8 +2424,12 @@ protected:
             bw, bh, 14.f,
             m.mine ? ccc4f(0.12f, 0.55f, 1.f, 1.f) : ccc4f(0.93f, 0.93f, 0.93f, 1.f)
         );
-        bubble->setPosition({bx, 2.f});
-        row->addChild(bubble);
+        bubble->setPosition({bx, y0});
+        inner->addChild(bubble);
+        if (quote) {
+            quote->setPosition({bx + 10.f, y0 + baseH + 3.f});
+            inner->addChild(quote);
+        }
 
         // play button
         auto look = CCNode::create();
@@ -2101,9 +2451,9 @@ protected:
         menu->setTouchPriority(-520); // above the scroll layer so the tap reaches the button
         auto btn = CCMenuItemSpriteExtra::create(look, this, menu_selector(ChatPopup::onPlay));
         btn->setTag(m.idx);
-        btn->setPosition({bx + 8.f + 13.f, 2.f + bh / 2.f});
+        btn->setPosition({bx + 8.f + 13.f, cy});
         menu->addChild(btn);
-        row->addChild(menu);
+        inner->addChild(menu);
 
         // waveform
         auto wave = CCDrawNode::create();
@@ -2119,21 +2469,114 @@ protected:
             float amp = std::min(1.f, peak / 12000.f);
             float h = 3.f + amp * 14.f;
             float x = wx + ww * i / (bars - 1);
-            wave->drawSegment(
-                CCPoint(x, 2.f + bh / 2.f - h / 2.f), CCPoint(x, 2.f + bh / 2.f + h / 2.f), 1.1f, fg
-            );
+            wave->drawSegment(CCPoint(x, cy - h / 2.f), CCPoint(x, cy + h / 2.f), 1.1f, fg);
         }
-        row->addChild(wave);
+        inner->addChild(wave);
 
         auto dur = CCLabelBMFont::create(clockText(m.dur).c_str(), "chatFont.fnt");
         dur->setScale(0.55f);
         dur->setColor(m.mine ? ccColor3B{255, 255, 255} : ccColor3B{0, 0, 0});
         dur->setAnchorPoint({1.f, 0.5f});
-        dur->setPosition({bx + bw - 10.f, 2.f + bh / 2.f});
-        row->addChild(dur);
+        dur->setPosition({bx + bw - 10.f, cy});
+        inner->addChild(dur);
 
-        if (!m.mine) this->addAvatarAndName(row, m, bx, 2.f + bh, rowH);
+        if (!m.mine) this->addAvatarAndName(inner, m, bx, y0 + bh, rowH);
+        this->addFooter(inner, m, bx, bw);
+        this->registerRow(m, row, inner, rowH);
         return row;
+    }
+
+    // ---------------- swipe to reply
+    bool swipeBegan(CCPoint p) {
+        if (m_closing) return false;
+        auto lp = m_scroll->convertToNodeSpace(p);
+        if (lp.x < 0.f || lp.y < 0.f || lp.x > m_listW || lp.y > m_listH) return false;
+        for (size_t i = 0; i < m_rows.size(); i++) {
+            auto& r = m_rows[i];
+            auto rp = r.row->convertToNodeSpace(p);
+            if (rp.x >= 0.f && rp.x <= m_listW && rp.y >= 0.f && rp.y <= r.h) {
+                m_swRow = (int)i;
+                m_swStart = p;
+                m_swEngaged = false;
+                m_swDx = 0.f;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void swipeMoved(CCPoint p) {
+        if (m_swRow < 0 || m_swRow >= (int)m_rows.size()) return;
+        float dx = p.x - m_swStart.x, dy = p.y - m_swStart.y;
+        if (!m_swEngaged) {
+            if (dx > 14.f && dx > std::fabs(dy) * 1.6f) m_swEngaged = true;
+            else return;
+        }
+        m_swDx = dx;
+        auto& r = m_rows[m_swRow];
+        float off = std::max(0.f, std::min(dx, 56.f));
+        r.inner->setPositionX(off);
+        r.arrow->setVisible(off > 14.f);
+    }
+
+    void swipeEnded(bool cancelled) {
+        if (m_swRow < 0 || m_swRow >= (int)m_rows.size()) { m_swRow = -1; return; }
+        auto& r = m_rows[m_swRow];
+        m_swRow = -1;
+        bool trigger = m_swEngaged && !cancelled && m_swDx >= 40.f;
+        m_swEngaged = false;
+        r.inner->runAction(CCEaseOut::create(CCMoveTo::create(0.18f, CCPoint(0.f, 0.f)), 2.f));
+        r.arrow->setVisible(false);
+        if (trigger) this->setReply(r.idx);
+    }
+
+    void setReply(int idx) {
+        auto& log = CollabClient::get().chatLog;
+        if (idx < 0 || idx >= (int)log.size()) return;
+        auto const& m = log[idx];
+        m_replyIdx = idx;
+        std::string who = m.mine ? "yourself" : m.name;
+        m_replyTitle->setString(("Replying to " + who).c_str());
+        auto snippet = m.pcm.empty() ? snippetOf(m.text, 70) : std::string("Voice message");
+        m_replyText->setString(snippet.c_str());
+        m_replyBar->setVisible(true);
+        m_replyCancel->setVisible(true);
+        this->showSpacer(true);
+        if (m_input) m_input->focus();
+    }
+
+    void clearReply() {
+        m_replyIdx = -1;
+        m_replyBar->setVisible(false);
+        m_replyCancel->setVisible(false);
+        this->showSpacer(false);
+    }
+
+    void onCancelReply(CCObject*) {
+        this->clearReply();
+    }
+
+    void replyFields(std::string& name, std::string& text) {
+        auto& log = CollabClient::get().chatLog;
+        if (m_replyIdx < 0 || m_replyIdx >= (int)log.size()) return;
+        auto const& m = log[m_replyIdx];
+        name = m.name;
+        text = m.pcm.empty() ? snippetOf(m.text, 60) : std::string("Voice message");
+    }
+
+    void showSpacer(bool on) {
+        auto cl = m_scroll->m_contentLayer;
+        if (on && !m_spacer) {
+            m_spacer = CCNode::create();
+            m_spacer->setContentSize({m_listW, 28.f});
+            cl->addChild(m_spacer);
+            cl->updateLayout();
+            cl->setPositionY(0.f);
+        } else if (!on && m_spacer) {
+            m_spacer->removeFromParent();
+            m_spacer = nullptr;
+            cl->updateLayout();
+        }
     }
 
     // ---------------- sending
@@ -2143,6 +2586,9 @@ protected:
             Notification::create("Not connected to a room", NotificationIcon::Error)->show();
             return;
         }
+        std::string rn, rt;
+        this->replyFields(rn, rt);
+
         if (m_recording) {
             auto pcm = this->stopRecorder();
             this->setRecordingUI(false);
@@ -2150,8 +2596,9 @@ protected:
                 Notification::create("Voice message too short", NotificationIcon::Warning)->show();
                 return;
             }
-            c.sendVoice(pcm);
+            c.sendVoice(pcm, rn, rt);
             if (!c.chatLog.empty()) this->addMessage(c.chatLog.back());
+            this->clearReply();
             return;
         }
 
@@ -2162,9 +2609,10 @@ protected:
         text = text.substr(start);
         if (text.empty()) return;
 
-        c.sendChat(text);
+        c.sendChat(text, rn, rt);
         m_input->setString("");
         if (!c.chatLog.empty()) this->addMessage(c.chatLog.back());
+        this->clearReply();
     }
 
     void onExit(CCObject*) {
@@ -2385,11 +2833,41 @@ public:
     void addMessage(CollabClient::ChatMsg const& m) {
         auto cl = m_scroll->m_contentLayer;
         bool atBottom = cl->getPositionY() > -30.f;
+        if (m_spacer) m_spacer->removeFromParent();
         cl->addChild(this->makeRow(m));
+        if (m_spacer) cl->addChild(m_spacer);
         cl->updateLayout();
         if (atBottom || m.mine) cl->setPositionY(0.f);
         if (m_empty) m_empty->setVisible(false);
         handleTouchPriority(this);
+    }
+
+    // "Seen" goes under the last of my messages that a friend has read
+    void refreshSeen() {
+        auto& c = CollabClient::get();
+        int target = -1;
+        for (auto const& m : c.chatLog) {
+            if (m.mine && !c.readersOf(m.n).empty()) target = m.idx;
+        }
+        for (auto& [idx, lbl] : m_footers) {
+            if (!lbl) continue;
+            auto base = m_times.find(idx);
+            if (base == m_times.end()) continue;
+            std::string text = base->second;
+            if (idx == target && idx < (int)c.chatLog.size()) {
+                auto readers = c.readersOf(c.chatLog[idx].n);
+                std::string who = "Seen";
+                if (c.peers.size() > 1) {
+                    who += " by ";
+                    for (size_t i = 0; i < readers.size(); i++) {
+                        if (i) who += ", ";
+                        who += readers[i];
+                    }
+                }
+                text += "  -  " + who;
+            }
+            lbl->setString(text.c_str());
+        }
     }
 
     // opening: the window pops out
@@ -2419,6 +2897,7 @@ void CollabClient::pushChat(ChatMsg m) {
     if (m.mine) return;
     if (auto popup = ChatPopup::current()) {
         popup->addMessage(m);
+        this->sendSeenIfNeeded(); // the window is open, so you are reading it
         return;
     }
     if (!m.pcm.empty()) {
@@ -2428,6 +2907,10 @@ void CollabClient::pushChat(ChatMsg m) {
     auto text = m.text;
     if (text.size() > 60) text = text.substr(0, 57) + "...";
     Notification::create(m.name + ": " + text, NotificationIcon::Info)->show();
+}
+
+void CollabClient::onSeenChanged() {
+    if (auto popup = ChatPopup::current()) popup->refreshSeen();
 }
 
 static void openChatWindow() {
