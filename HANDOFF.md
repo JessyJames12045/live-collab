@@ -125,3 +125,12 @@ Added by the Claude that built the sync/ghost features (not the chat).
 - **Show touches:** `TouchTracker` (a non-swallowing targeted touch layer, priority -550) records my fingers in `touchesDown`. `sampleTouches()` sends `type:"touch"` batches (`t;id,x,y;...` joined by `|`) through the same `/send` and `/play` ring as playtest samples (server stores `kind`). `ingestTouch` and `updateTouches` draw colored dots (peer's icon color) with smoothing. Touches are not sent while playtesting or while a popup / pause menu is open.
 - **Rates:** `/poll` every 0.25 s, presence every 0.15 s (own timer `presTick`), `/play` every 0.1 s (always on now, not only while someone plays).
 - Server: `/send` accepts `type:"touch"` like `"play"`; `/play` entries now carry `kind`.
+
+---
+# Addendum (v0.14.0): create a room with one click, join from "My Levels"
+
+- **Host:** pause menu > Collab > **New room** makes a 6-letter code (`makeRoomCode`), opens the room, copies the code to the clipboard, and sets `autoSendLevel` so the whole level is sent as soon as the first poll succeeds. **Copy** copies the current code again. (The old Test button was removed.)
+- **Friend:** `CollabBrowser` (hook on `LevelBrowserLayer::init`, only for `SearchType::MyLevels`) adds a **Join Collab** button. `JoinPopup` takes the code (with a Paste button), creates a new local `GJGameLevel` ("Collab Level", editor type, inserted into `LocalLevelManager::m_localLevels`), stores `g_pendingJoinCode`, and opens `LevelEditorLayer::scene`.
+- `CollabEditorUI::init` sees `g_pendingJoinCode` and, 0.9 s later, calls `CollabClient::startJoin(code)`. That starts the normal session and sets `joining = true`. While joining, `poll()` puts the host's messages into `joinQueue`; `processJoin()` (called from `CollabPoller::update`) applies one message per frame and tracks `joinSettingsDone`, `joinObjDone / joinObjTotal`. `JoinLoader` is the full-screen loading overlay that shows these. After half a second with an empty queue, `finishJoin()` runs: it shows "Download song?" (title, artist, ID, No / Yes) if the host's song is a custom song that is not downloaded (`MusicDownloadManager::isSongDownloaded`).
+- The host's full `settings` message now also carries `lname` (level name), `objs` (object count), `sname` and `sartist` (song title and artist).
+- Replays rely on the server log (`MAX_LOG`, 5000 messages), so a very long session can lose the oldest objects for a new joiner. If that happens, make the host press **Send my level** after the joiner connects, or raise `MAX_LOG`.
