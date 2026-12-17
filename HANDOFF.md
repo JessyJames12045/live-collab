@@ -163,3 +163,10 @@ Added by the Claude that built the sync/ghost features (not the chat).
 - **Ship:** the ghost gets an inner cube (`Ghost::in1/in2`) drawn behind the ship sprite.
 - **Spider/robot legs:** the animation name is worked out from the movement (ground / speed / going up or down) for the spider and as a fallback for the robot, and applied with `runAnimation` (spider) / `tweenToAnimation` (robot) once it has been stable for 3 frames.
 - **Particles:** `updateGhostFx` draws a ship/swing flame, ufo sparks, a wave line trail, ground dust and a take-off puff with a `CCDrawNode` (premultiplied colors).
+
+---
+# Addendum (v0.18.0): ms display, safer songs, other mods' objects
+
+- **Ping label:** `onRtt()` smooths the round-trip time of the presence POSTs; `updatePing()` shows "NN ms" (green < 80, yellow < 160, orange < 300, red) at the bottom right: above the Rotate button in the editor, in the corner while playtesting.
+- **Songs:** a song id is only written into a level when `isSongDownloaded(id)` (or it is a built-in track). `applySettings` no longer overwrites the song for a joined friend; while joining, `finishJoin()` applies it after the download question succeeds (`askDownloadSong(..., onDone)`). Reason: other servers (GDPS) have different song databases and an unknown id could crash the song menu.
+- **Other mods' objects (Allium etc.):** `scanObjects()` (every ~0.6 s from `checkEdits`) tracks and sends objects that appeared without going through `createObject` / `createObjectsFromString`; every ~2.4 s it also sends `del` for tracked objects that vanished. Objects that were in the level when the session started (`baseline`) are only sent by **Send my level**.
