@@ -154,3 +154,12 @@ Added by the Claude that built the sync/ghost features (not the chat).
 - **Notices** come from `poll()`: a peer appears in presence = "joined the editor", `playing` flips = "started / ended a playtest", a peer disappears = "left the editor". They are skipped for the first poll (`historyMode` / `firstPollDone`) and while `processJoin` replays old messages, so old events never pop up.
 - **Leaving:** `stop()` posts `type:"leave"` (`cid`, `name`, `host`, `reason`). Receivers erase that peer from `peers` at once (icon and screen vanish) and show "left the editor". The server also deletes that client's presence, and the presence timeout is 8 s now (was 12 s).
 - **Host leaves:** `isHost` is set by **New room** (cleared by Connect / Join). When a host's `leave` arrives at someone who is not the host, `hostLeft()` shows "Collab ended" and, on OK, runs `EditorPauseLayer::onSaveAndExit` (saves, then goes back to the menu).
+
+---
+# Addendum (v0.17.0): less delay, ship cube, spider legs, ghost particles
+
+- **Long polling (server + client):** `/poll` and `/play` accept `wait=1`. If nothing is new the server parks the request (max 5 s) and answers it the moment something happens (`wake()` after `/send`). The client asks again right away from the callback (`poll()` / `pollPlay()` chain; `pollTight` / `playTight` stop the chain if answers come back suspiciously fast, e.g. with an old server). The old timers are still there as a fallback.
+- Smaller buffers: ghost playback 160 ms behind (was 250), touches 100 ms, play/touch batches every 70 ms, edit check every 0.15 s.
+- **Ship:** the ghost gets an inner cube (`Ghost::in1/in2`) drawn behind the ship sprite.
+- **Spider/robot legs:** the animation name is worked out from the movement (ground / speed / going up or down) for the spider and as a fallback for the robot, and applied with `runAnimation` (spider) / `tweenToAnimation` (robot) once it has been stable for 3 frames.
+- **Particles:** `updateGhostFx` draws a ship/swing flame, ufo sparks, a wave line trail, ground dust and a take-off puff with a `CCDrawNode` (premultiplied colors).

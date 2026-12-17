@@ -1,4 +1,4 @@
-// Live Collab relay server (HTTP polling, no dependencies)
+// Live Collab relay server (HTTP long polling, no dependencies)
 const http = require("http");
 
 const port = process.env.PORT || 8080;
@@ -19,8 +19,66 @@ function getRoom(code) {
 }
 
 function send(res, status, obj) {
+  if (res.writableEnded || res.destroyed) return;
   res.writeHead(status, { "Content-Type": "application/json" });
   res.end(JSON.stringify(obj));
+}
+
+function pollPayload(room, client, since) {
+  const msgs = room.log.filter((m) => m.seq > since && m.client !== client);
+  // who else is here (cursor/selection), only if seen in the last 8 seconds
+  const presence = [];
+  if (room.presence) {
+    const now = Date.now();
+    for (const [c, p] of room.presence) {
+      if (now - p.ts >= 8000) room.presence.delete(c);
+      else if (c !== client) presence.push({ client: c, msg: p.msg });
+    }
+  }
+  return { seq: room.seq, msgs, presence, pseq: room.pseq || 0 };
+}
+
+function playPayload(room, client, since) {
+  const play = (room.play || []).filter((e) => e.seq > since && e.client !== client);
+  return { seq: room.pseq || 0, play };
+}
+
+// Long polling: a request that has nothing new to say waits (up to a few seconds) and is
+// answered the moment something happens, so updates arrive almost instantly.
+const waiters = new Map(); // room code -> Set of waiting requests
+
+function answer(w) {
+  const room = getRoom(w.code);
+  send(w.res, 200, w.kind === "poll" ? pollPayload(room, w.client, w.since) : playPayload(room, w.client, w.since));
+}
+
+function wake(code, kind, exceptClient) {
+  const set = waiters.get(code);
+  if (!set) return;
+  for (const w of [...set]) {
+    if (w.kind !== kind || w.client === exceptClient) continue;
+    clearTimeout(w.timer);
+    set.delete(w);
+    answer(w);
+  }
+}
+
+function park(code, kind, res, client, since, maxMs) {
+  let set = waiters.get(code);
+  if (!set) {
+    set = new Set();
+    waiters.set(code, set);
+  }
+  const w = { code, kind, res, client, since };
+  w.timer = setTimeout(() => {
+    set.delete(w);
+    answer(w);
+  }, maxMs);
+  set.add(w);
+  res.on("close", () => {
+    clearTimeout(w.timer);
+    set.delete(w);
+  });
 }
 
 const server = http.createServer((req, res) => {
@@ -32,35 +90,32 @@ const server = http.createServer((req, res) => {
     return res.end("live-collab server ok");
   }
 
-  // GET /poll?room=ABC&client=ID&since=N  -> messages from OTHER clients
+  // GET /poll?room=ABC&client=ID&since=N[&wait=1]  -> messages and presence of the OTHERS
   if (req.method === "GET" && url.pathname === "/poll") {
     const code = url.searchParams.get("room");
     const client = url.searchParams.get("client");
     const since = parseInt(url.searchParams.get("since") || "0", 10) || 0;
     if (!code) return send(res, 400, { error: "no room" });
     const room = getRoom(code);
-    const msgs = room.log.filter((m) => m.seq > since && m.client !== client);
-    // who else is here (cursor/selection), only if seen in the last 12 seconds
-    const presence = [];
-    if (room.presence) {
-      const now = Date.now();
-      for (const [c, p] of room.presence) {
-        if (now - p.ts >= 8000) room.presence.delete(c);
-        else if (c !== client) presence.push({ client: c, msg: p.msg });
-      }
+    const payload = pollPayload(room, client, since);
+    if (url.searchParams.get("wait") !== "1" || payload.msgs.length > 0 || since === 0) {
+      return send(res, 200, payload);
     }
-    return send(res, 200, { seq: room.seq, msgs, presence, pseq: room.pseq || 0 });
+    return park(code, "poll", res, client, since, 5000);
   }
 
-  // GET /play?room=ABC&client=ID&since=N -> live playtest samples from the others
+  // GET /play?room=ABC&client=ID&since=N[&wait=1] -> live playtest and touch samples from the others
   if (req.method === "GET" && url.pathname === "/play") {
     const code = url.searchParams.get("room");
     const client = url.searchParams.get("client");
     const since = parseInt(url.searchParams.get("since") || "0", 10) || 0;
     if (!code) return send(res, 400, { error: "no room" });
     const room = getRoom(code);
-    const play = (room.play || []).filter((e) => e.seq > since && e.client !== client);
-    return send(res, 200, { seq: room.pseq || 0, play });
+    const payload = playPayload(room, client, since);
+    if (url.searchParams.get("wait") !== "1" || payload.play.length > 0) {
+      return send(res, 200, payload);
+    }
+    return park(code, "play", res, client, since, 5000);
   }
 
   // POST /send  body: { room, client, msg }
@@ -81,7 +136,8 @@ const server = http.createServer((req, res) => {
       if (data.msg && data.msg.type === "presence") {
         if (!room.presence) room.presence = new Map();
         room.presence.set(data.client, { msg: data.msg, ts: Date.now() });
-        return send(res, 200, { ok: true });
+        send(res, 200, { ok: true });
+        return wake(data.room, "poll", data.client);
       }
       // live playtest samples: short-lived, not kept in the normal log
       if (data.msg && (data.msg.type === "play" || data.msg.type === "touch")) {
@@ -89,7 +145,8 @@ const server = http.createServer((req, res) => {
         if (!room.play) room.play = [];
         room.play.push({ seq: room.pseq, client: data.client, kind: data.msg.type, data: data.msg.data });
         if (room.play.length > 400) room.play.splice(0, room.play.length - 400);
-        return send(res, 200, { ok: true });
+        send(res, 200, { ok: true });
+        return wake(data.room, "play", data.client);
       }
       room.seq += 1;
       const entry = { seq: room.seq, client: data.client, msg: data.msg };
@@ -105,6 +162,7 @@ const server = http.createServer((req, res) => {
       }
       if (room.log.length > MAX_LOG) room.log.splice(0, room.log.length - MAX_LOG);
       send(res, 200, { ok: true, seq: room.seq });
+      wake(data.room, "poll", data.client);
     });
     return;
   }
