@@ -465,6 +465,8 @@ public:
     bool touchWasActive = false;
     double lastTouchSampleT = 0, lastTouchSendT = 0;
     bool presenceBusy = false;
+    double pollStartMs = 0, playStartMs = 0;
+    int pollTight = 0, playTight = 0;
     int presenceTick = 0;
     std::string lastPresenceKey;
     int session = 0;
@@ -495,15 +497,31 @@ public:
         float x2 = 0, y2 = 0, rot2 = 0, scale2 = 1;
         std::string anim2;
     };
+    struct FxParticle {
+        CCPoint pos = {0.f, 0.f};
+        CCPoint vel = {0.f, 0.f};
+        float life = 0.f, maxLife = 1.f, size = 3.f;
+        ccColor3B col = {255, 255, 255};
+    };
     struct Ghost {
         std::deque<Sample> q;
         double offset = 0;
         bool synced = false;
         double lastArrival = 0;
         Ref<SimplePlayer> p1, p2;
+        Ref<SimplePlayer> in1, in2; // the cube inside a ship
         int mode1 = -1, mode2 = -1;
         std::string anim1, anim2;
+        std::string cand1, cand2; // robot/spider leg animation that is about to start
+        int candCnt1 = 0, candCnt2 = 0;
         Ref<CCLabelBMFont> label;
+        // particles and wave trail
+        Ref<CCDrawNode> fx;
+        std::vector<FxParticle> parts;
+        std::deque<std::pair<double, CCPoint>> trail;
+        CCPoint lastPos = {0.f, 0.f};
+        bool hadLast = false;
+        bool lastGround = true;
     };
     std::unordered_map<std::string, Ghost> ghosts;
     int64_t playSeq = -1;
@@ -596,6 +614,9 @@ public:
         for (auto& [k, g] : ghosts) {
             if (g.p1) g.p1->removeFromParent();
             if (g.p2) g.p2->removeFromParent();
+            if (g.in1) g.in1->removeFromParent();
+            if (g.in2) g.in2->removeFromParent();
+            if (g.fx) g.fx->removeFromParent();
             if (g.label) g.label->removeFromParent();
         }
         joining = false;
@@ -623,9 +644,10 @@ public:
         if (!active || busy) return;
         busy = true;
         auto url = fmt::format(
-            "{}/poll?room={}&client={}&since={}",
+            "{}/poll?room={}&client={}&since={}&wait=1", // the server answers as soon as something happens
             baseUrl(), room, clientId, lastSeq
         );
+        pollStartMs = nowMs();
         async::spawn(web::WebRequest().get(url), [this](web::WebResponse res) {
             busy = false;
             if (!active) return;
@@ -724,6 +746,11 @@ public:
             // start listening to live data from "now" on, so old samples are never replayed
             if (playSeq < 0) playSeq = (int64_t)value["pseq"].asInt().unwrapOr(-1);
             this->redrawPeers();
+
+            // ask again right away (no waiting for a timer): this is what makes it feel live
+            double el = nowMs() - pollStartMs;
+            pollTight = el < 40.0 ? pollTight + 1 : 0;
+            if (pollTight < 6) this->poll();
         });
     }
 
@@ -1330,7 +1357,7 @@ public:
             outSamples.push_back(std::move(smp));
             if (outSamples.size() > 300) outSamples.erase(outSamples.begin(), outSamples.begin() + 100);
         }
-        if (t - lastPlaySendT >= 110.0 && !playSendBusy && !outSamples.empty()) {
+        if (t - lastPlaySendT >= 70.0 && !playSendBusy && !outSamples.empty()) {
             lastPlaySendT = t;
             std::string data;
             for (size_t i = 0; i < outSamples.size(); i++) {
@@ -1387,7 +1414,7 @@ public:
             touchWasActive = anyDown;
             if (outTouches.size() > 300) outTouches.erase(outTouches.begin(), outTouches.begin() + 100);
         }
-        if (t - lastTouchSendT >= 110.0 && !touchSendBusy && !outTouches.empty()) {
+        if (t - lastTouchSendT >= 70.0 && !touchSendBusy && !outTouches.empty()) {
             lastTouchSendT = t;
             std::string data;
             for (size_t i = 0; i < outTouches.size(); i++) {
@@ -1454,7 +1481,7 @@ public:
                 ++it;
                 continue;
             }
-            double target = g.q.back().t - 140.0; // a little behind, so it moves smoothly
+            double target = g.q.back().t - 100.0; // a little behind, so it moves smoothly
             if (!g.synced) { g.offset = now - target; g.synced = true; }
             else g.offset += ((now - target) - g.offset) * 0.03;
             double rt = now - g.offset;
@@ -1529,7 +1556,8 @@ public:
     void pollPlay() {
         if (!active || playPollBusy || playSeq < 0) return;
         playPollBusy = true;
-        auto url = fmt::format("{}/play?room={}&client={}&since={}", baseUrl(), room, clientId, playSeq);
+        auto url = fmt::format("{}/play?room={}&client={}&since={}&wait=1", baseUrl(), room, clientId, playSeq);
+        playStartMs = nowMs();
         async::spawn(web::WebRequest().get(url), [this](web::WebResponse res) {
             playPollBusy = false;
             if (!active || !res.ok()) return;
@@ -1546,13 +1574,22 @@ public:
                 }
             }
             playSeq = (int64_t)value["seq"].asInt().unwrapOr(playSeq);
+            double el = nowMs() - playStartMs;
+            playTight = el < 40.0 ? playTight + 1 : 0;
+            if (playTight < 6) this->pollPlay();
         });
+    }
+
+    static float frand(float lo, float hi) {
+        return lo + (hi - lo) * ((float)std::rand() / (float)RAND_MAX);
     }
 
     // show one remote player with the right icon, rotation and animation
     void showGhostPlayer(
-        Ref<SimplePlayer>& sp, int& curMode, std::string& curAnim, Peer const& pr, CCNode* layer,
-        int mode, float x, float y, float rot, int flags, float scale, std::string const& anim
+        Ref<SimplePlayer>& sp, Ref<SimplePlayer>& inner, int& curMode, std::string& curAnim,
+        std::string& cand, int& candCnt, Peer const& pr, CCNode* layer,
+        int mode, float x, float y, float rot, int flags, float scale, std::string const& anim,
+        float vx, float vy
     ) {
         if (mode < 0 || mode > 7) mode = 0;
         int iconId = pr.modeIcons[mode];
@@ -1569,13 +1606,51 @@ public:
             sp->setOpacity(204);
             curMode = mode;
             curAnim.clear();
-        }
-        if ((mode == 5 || mode == 6) && anim != "-" && anim != curAnim) {
-            GJRobotSprite* spr = mode == 5 ? sp->m_robotSprite : sp->m_spiderSprite;
-            if (spr) spr->tweenToAnimation(anim, 0.1f);
-            curAnim = anim;
+            cand.clear();
+            candCnt = 0;
         }
         bool flip = (flags & 1) && (mode == 1 || mode == 3 || mode == 5 || mode == 6 || mode == 7);
+
+        // robot and spider legs: use the animation of the real player, or work it out from the movement
+        if (mode == 5 || mode == 6) {
+            std::string want = anim;
+            if (mode == 6 || want == "-") {
+                bool ground = (flags & 2) != 0;
+                float up = (flags & 1) ? -vy : vy;
+                if (ground) want = std::fabs(vx) > 25.f ? "run" : "idle01";
+                else want = up > 0.f ? "jump_loop" : "fall_loop";
+            }
+            if (want == cand) ++candCnt;
+            else { cand = want; candCnt = 1; }
+            if (candCnt >= 3 && want != curAnim) { // stable for 3 frames: start it
+                GJRobotSprite* spr = mode == 5 ? sp->m_robotSprite : sp->m_spiderSprite;
+                if (spr) {
+                    if (mode == 5) spr->tweenToAnimation(want, 0.1f);
+                    else spr->runAnimation(want);
+                }
+                curAnim = want;
+            }
+        }
+
+        // ship: the cube sits inside the ship
+        if (mode == 1) {
+            if (!inner) {
+                inner = SimplePlayer::create(pr.modeIcons[0]);
+                inner->setCascadeOpacityEnabled(true);
+                inner->setColor(pr.c1);
+                inner->setSecondColor(pr.c2);
+                inner->setOpacity(204);
+                layer->addChild(inner, 9997); // behind the ship, so it shows through the dome
+            }
+            float rad = rot * 3.14159265f / 180.f;
+            float d = 5.5f * 0.9f * scale * (flip ? -1.f : 1.f);
+            inner->setScale(0.5f * scale);
+            inner->setPosition(ccp(x + std::sin(rad) * d, y + std::cos(rad) * d));
+            inner->setRotation(rot);
+            inner->setVisible(true);
+        }
+        else if (inner) inner->setVisible(false);
+
         sp->setScaleX(0.9f * scale);
         sp->setScaleY(0.9f * scale * (flip ? -1.f : 1.f));
         sp->setPosition(ccp(x, y));
@@ -1583,8 +1658,88 @@ public:
         sp->setVisible(true);
     }
 
+    // simple particles for the ghost: ship flame, ground dust, jump puff, wave trail
+    void updateGhostFx(
+        Ghost& g, CCNode* layer, Peer const& pr, int mode, float x, float y, float rot,
+        int flags, float scale, float vx, float dt
+    ) {
+        if (!g.fx || g.fx->getParent() != layer) {
+            if (g.fx) g.fx->removeFromParent();
+            g.fx = CCDrawNode::create();
+            layer->addChild(g.fx, 9997);
+        }
+        g.fx->clear();
+        float rad = rot * 3.14159265f / 180.f;
+        CCPoint fwd = ccp(std::cos(rad), -std::sin(rad)); // the way the nose points
+        bool ground = (flags & 2) != 0;
+        bool upside = (flags & 1) != 0;
+        double now = nowMs();
+        float s = scale;
+
+        auto spawn = [&](CCPoint pos, CCPoint vel, float life, float size, ccColor3B col) {
+            FxParticle p;
+            p.pos = pos; p.vel = vel; p.life = p.maxLife = life; p.size = size; p.col = col;
+            g.parts.push_back(p);
+        };
+
+        if (mode == 1 || mode == 7) { // ship / swing: flame at the back
+            for (int i = 0; i < 2; i++) {
+                spawn(
+                    ccp(x, y) - fwd * (14.f * s) + ccp(frand(-1.5f, 1.5f), frand(-3.f, 1.f)),
+                    fwd * frand(-70.f, -35.f) + ccp(frand(-10.f, 10.f), frand(-10.f, 10.f)),
+                    frand(0.25f, 0.45f), frand(2.5f, 4.f) * s,
+                    mode == 1 ? ccColor3B{255, 170, 50} : ccColor3B{90, 200, 255}
+                );
+            }
+        }
+        if (mode == 3 && std::rand() % 3 == 0) { // ufo: little sparks below
+            spawn(ccp(x + frand(-6.f, 6.f), y - 8.f * s), ccp(frand(-10.f, 10.f), frand(-40.f, -15.f)),
+                  frand(0.25f, 0.4f), 2.5f * s, ccColor3B{170, 230, 255});
+        }
+        if (mode == 4) { // wave: a line trail in the player's color
+            g.trail.push_back({now, ccp(x, y)});
+            while (!g.trail.empty() && now - g.trail.front().first > 450.0) g.trail.pop_front();
+            for (size_t i = 1; i < g.trail.size(); i++) {
+                float a = 1.f - (float)((now - g.trail[i].first) / 450.0);
+                ccColor4F col = {pr.c1.r / 255.f * a, pr.c1.g / 255.f * a, pr.c1.b / 255.f * a, a};
+                g.fx->drawSegment(g.trail[i - 1].second, g.trail[i].second, 2.5f * s, col);
+            }
+        }
+        else g.trail.clear();
+
+        if (mode == 0 || mode == 2 || mode == 5 || mode == 6) { // cube, ball, robot, spider
+            float sgn = upside ? -1.f : 1.f;
+            if (ground && std::fabs(vx) > 40.f && std::rand() % 3 == 0) { // dust behind the feet
+                spawn(ccp(x - 8.f * s, y - 12.f * s * sgn), ccp(frand(-25.f, -5.f), sgn * frand(8.f, 28.f)),
+                      frand(0.25f, 0.4f), 2.4f * s, ccColor3B{225, 225, 225});
+            }
+            if (g.lastGround && !ground) { // took off: a small puff
+                for (int i = 0; i < 5; i++) {
+                    spawn(ccp(x + frand(-6.f, 6.f), y - 12.f * s * sgn), ccp(frand(-35.f, 35.f), sgn * frand(5.f, 30.f)),
+                          frand(0.25f, 0.4f), 2.6f * s, ccColor3B{235, 235, 235});
+                }
+            }
+        }
+        g.lastGround = ground;
+
+        for (size_t i = 0; i < g.parts.size();) {
+            auto& p = g.parts[i];
+            p.life -= dt;
+            if (p.life <= 0.f) {
+                g.parts.erase(g.parts.begin() + i);
+                continue;
+            }
+            p.pos = p.pos + p.vel * dt;
+            float a = p.life / p.maxLife;
+            ccColor4F col = {p.col.r / 255.f * a, p.col.g / 255.f * a, p.col.b / 255.f * a, a}; // premultiplied
+            g.fx->drawDot(p.pos, p.size * (0.4f + 0.6f * a), col);
+            ++i;
+        }
+        if (g.parts.size() > 120) g.parts.erase(g.parts.begin(), g.parts.begin() + (g.parts.size() - 120));
+    }
+
     // runs every frame: smooth, slightly delayed playback of what the other person's player did
-    void updateGhosts() {
+    void updateGhosts(float dt) {
         auto editor = LevelEditorLayer::get();
         if (!active || !editor || !editor->m_objectLayer) return;
         auto layer = editor->m_objectLayer;
@@ -1597,12 +1752,21 @@ public:
             if (stale) {
                 if (g.p1) g.p1->setVisible(false);
                 if (g.p2) g.p2->setVisible(false);
+                if (g.in1) g.in1->setVisible(false);
+                if (g.in2) g.in2->setVisible(false);
                 if (g.label) g.label->setVisible(false);
+                if (g.fx) g.fx->clear();
+                g.parts.clear();
+                g.trail.clear();
+                g.hadLast = false;
                 g.q.clear();
                 g.synced = false;
                 if (pit == peers.end()) {
                     if (g.p1) g.p1->removeFromParent();
                     if (g.p2) g.p2->removeFromParent();
+                    if (g.in1) g.in1->removeFromParent();
+                    if (g.in2) g.in2->removeFromParent();
+                    if (g.fx) g.fx->removeFromParent();
                     if (g.label) g.label->removeFromParent();
                     it = ghosts.erase(it);
                     continue;
@@ -1612,7 +1776,7 @@ public:
             }
 
             // clock: play things back about 250 ms behind the newest data
-            double target = g.q.back().t - 250.0;
+            double target = g.q.back().t - 160.0;
             if (!g.synced) {
                 g.offset = now - target;
                 g.synced = true;
@@ -1639,7 +1803,18 @@ public:
             float y = b ? a.y + (b->y - a.y) * k : a.y;
             float r = b ? lerpAngle(a.rot, b->rot, k) : a.rot;
 
-            this->showGhostPlayer(g.p1, g.mode1, g.anim1, pit->second, layer, a.mode, x, y, r, a.flags, a.scale, a.anim);
+            float vx = 0.f, vy = 0.f; // how fast it moves (units per second)
+            if (g.hadLast && dt > 0.0001f) {
+                vx = (x - g.lastPos.x) / dt;
+                vy = (y - g.lastPos.y) / dt;
+            }
+            this->showGhostPlayer(
+                g.p1, g.in1, g.mode1, g.anim1, g.cand1, g.candCnt1, pit->second, layer,
+                a.mode, x, y, r, a.flags, a.scale, a.anim, vx, vy
+            );
+            this->updateGhostFx(g, layer, pit->second, a.mode, x, y, r, a.flags, a.scale, vx, dt);
+            g.lastPos = ccp(x, y);
+            g.hadLast = true;
 
             if (a.hasP2) {
                 float x2 = a.x2, y2 = a.y2, r2 = a.rot2;
@@ -1648,7 +1823,10 @@ public:
                     y2 = a.y2 + (b->y2 - a.y2) * k;
                     r2 = lerpAngle(a.rot2, b->rot2, k);
                 }
-                this->showGhostPlayer(g.p2, g.mode2, g.anim2, pit->second, layer, a.mode2, x2, y2, r2, a.flags2, a.scale2, a.anim2);
+                this->showGhostPlayer(
+                    g.p2, g.in2, g.mode2, g.anim2, g.cand2, g.candCnt2, pit->second, layer,
+                    a.mode2, x2, y2, r2, a.flags2, a.scale2, a.anim2, vx, vy
+                );
             }
             else if (g.p2) {
                 g.p2->setVisible(false);
@@ -2099,7 +2277,7 @@ public:
             ret->autorelease();
             ret->schedule(schedule_selector(CollabPoller::tick), 0.25f);
             ret->schedule(schedule_selector(CollabPoller::presTick), 0.15f);
-            ret->schedule(schedule_selector(CollabPoller::editTick), 0.3f);
+            ret->schedule(schedule_selector(CollabPoller::editTick), 0.15f);
             ret->schedule(schedule_selector(CollabPoller::playTick), 0.1f);
             ret->scheduleUpdate();
             return ret;
@@ -2132,7 +2310,7 @@ public:
     void update(float dt) override {
         auto& c = CollabClient::get();
         c.samplePlayers();
-        c.updateGhosts();
+        c.updateGhosts(dt);
         c.drawPeerViews(dt);
         c.updateHud();
         c.sampleTouches();
