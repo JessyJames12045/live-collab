@@ -270,7 +270,7 @@ static std::string settingsSnapshot(LevelEditorLayer* ed) {
 // CollabClient: relay server over HTTP polling + object syncing
 // ---------------------------------------------------------------
 // Download-song flow (asks, shows a loading screen, then complete / failed + retry)
-void askDownloadSong(int sid, std::string name, std::string artist);
+void askDownloadSong(int sid, std::string name, std::string artist, std::function<void()> onDone = nullptr);
 // Twitch-style live feed (chat, joins, leaves, playtests). Returns false if the feed is not on screen.
 bool feedPush(std::string const& name, ccColor3B nameColor, std::string const& text, ccColor3B textColor);
 
@@ -466,6 +466,10 @@ public:
     double lastTouchSampleT = 0, lastTouchSendT = 0;
     bool presenceBusy = false;
     double pollStartMs = 0, playStartMs = 0;
+    double pingMs = -1;                // smoothed round-trip time to the server
+    Ref<CCLabelBMFont> pingLabel;
+    std::unordered_set<GameObject*> baseline; // objects that were in the level before the session started
+    int scanTick = 0;
     int pollTight = 0, playTight = 0;
     int presenceTick = 0;
     std::string lastPresenceKey;
@@ -484,6 +488,8 @@ public:
     int joinIdle = 0, joinObjTotal = 0, joinObjDone = 0, joinSong = 0;
     std::string joinSongName, joinSongArtist;
     std::deque<matjson::Value> joinQueue;
+    int joinTrack = 0;
+    std::string joinSongIDs, joinSfxIDs;
     void startJoin(std::string const& code);
 
     // ---- live view of someone else's playtest
@@ -611,6 +617,10 @@ public:
         hud = nullptr;
         hudItems.clear();
         hasPendingSettings = false;
+        if (pingLabel) pingLabel->removeFromParent();
+        pingLabel = nullptr;
+        pingMs = -1;
+        baseline.clear();
         for (auto& [k, g] : ghosts) {
             if (g.p1) g.p1->removeFromParent();
             if (g.p2) g.p2->removeFromParent();
@@ -981,11 +991,17 @@ public:
                 if (fromSettings && fromSettings != live) fromSettings->setupFromString(colors);
             }
         }
-        if (msg.contains("song")) {
-            editor->m_level->m_songID = (int)msg["song"].asInt().unwrapOr(editor->m_level->m_songID);
-            editor->m_level->m_audioTrack = (int)msg["track"].asInt().unwrapOr(editor->m_level->m_audioTrack);
-            editor->m_level->m_songIDs = msg["songs"].asString().unwrapOr(editor->m_level->m_songIDs);
-            editor->m_level->m_sfxIDs = msg["sfx"].asString().unwrapOr(editor->m_level->m_sfxIDs);
+        if (msg.contains("song") && !joining) { // while joining, the song is applied after the download question
+            int sid = (int)msg["song"].asInt().unwrapOr(0);
+            if (sid <= 0 || MusicDownloadManager::sharedState()->isSongDownloaded(sid)) {
+                editor->m_level->m_songID = sid;
+                editor->m_level->m_audioTrack = (int)msg["track"].asInt().unwrapOr(editor->m_level->m_audioTrack);
+                editor->m_level->m_songIDs = msg["songs"].asString().unwrapOr(editor->m_level->m_songIDs);
+                editor->m_level->m_sfxIDs = msg["sfx"].asString().unwrapOr(editor->m_level->m_sfxIDs);
+            }
+            else { // another server / not downloaded: do not touch the song (this could crash the song menu)
+                feedPush("", {255, 255, 255}, fmt::format("Host song {} is not downloaded here: kept your song", sid), {255, 170, 80});
+            }
         }
 
         editor->updateLevelColors();
@@ -1014,6 +1030,36 @@ public:
         auto snap = settingsSnapshot(editor);
         if (snap.empty() || snap == lastSettings) return;
         this->sendSettings(editor);
+    }
+
+    void onRtt(double ms) {
+        pingMs = pingMs < 0 ? ms : pingMs * 0.6 + ms * 0.4;
+    }
+
+    // "45 ms" at the bottom right (above Rotate in the editor, in the corner while playtesting)
+    void updatePing() {
+        auto scene = CCDirector::get()->getRunningScene();
+        if (!active || !scene || pingMs < 0) {
+            if (pingLabel) pingLabel->setVisible(false);
+            return;
+        }
+        if (!pingLabel || pingLabel->getParent() != scene) {
+            if (pingLabel) pingLabel->removeFromParent();
+            pingLabel = CCLabelBMFont::create("", "bigFont.fnt");
+            pingLabel->setScale(0.35f);
+            scene->addChild(pingLabel, 9600);
+        }
+        auto win = CCDirector::get()->getWinSize();
+        int ms = (int)pingMs;
+        pingLabel->setString(fmt::format("{} ms", ms).c_str());
+        ccColor3B col = {255, 90, 90};
+        if (ms < 80) col = {110, 255, 120};
+        else if (ms < 160) col = {255, 235, 90};
+        else if (ms < 300) col = {255, 160, 60};
+        pingLabel->setColor(col);
+        pingLabel->setOpacity(220);
+        pingLabel->setVisible(true);
+        pingLabel->setPosition(amPlaying ? ccp(win.width - 40.f, 14.f) : ccp(win.width - 42.f, 100.f));
     }
 
     // tell the others where I am looking and what I have selected
@@ -1072,9 +1118,13 @@ public:
         body["room"] = room;
         body["client"] = clientId;
         body["msg"] = msg;
+        double sentAt = nowMs();
         async::spawn(
             web::WebRequest().bodyJSON(body).post(this->baseUrl() + "/send"),
-            [this](web::WebResponse) { presenceBusy = false; }
+            [this, sentAt](web::WebResponse res) {
+                presenceBusy = false;
+                if (res.ok()) this->onRtt(nowMs() - sentAt); // measures the speed to the server
+            }
         );
     }
 
@@ -1845,6 +1895,50 @@ public:
         }
     }
 
+    // Objects created by other mods (drawing mods, etc.) do not go through the normal hooks.
+    // Every ~0.6 s new objects are found and sent; every ~2.4 s removed ones are found too.
+    void scanObjects() {
+        auto editor = LevelEditorLayer::get();
+        if (!active || !editor || !editor->m_objects || applying || joining) return;
+        if ((int)editor->m_playbackMode != 0) return;
+
+        std::vector<std::string> ids;
+        std::string data;
+        auto flush = [&] {
+            if (!ids.empty()) {
+                this->sendAdd(ids, data);
+                ids.clear();
+                data.clear();
+            }
+        };
+        for (auto obj : CCArrayExt<GameObject*>(editor->m_objects)) {
+            if (!obj || byObj.contains(obj) || baseline.contains(obj)) continue;
+            auto id = this->newId();
+            this->track(obj, id);
+            ids.push_back(id);
+            data += withSemicolon(obj->getSaveString(editor));
+            if (ids.size() >= 150) flush();
+        }
+        flush();
+
+        if (scanTick % 16 == 0) { // objects that vanished without the delete hook seeing it
+            std::unordered_set<GameObject*> present;
+            for (auto obj : CCArrayExt<GameObject*>(editor->m_objects)) present.insert(obj);
+            for (auto it = byObj.begin(); it != byObj.end();) {
+                if (!present.contains(it->first)) {
+                    auto id = it->second;
+                    this->sendDel(id);
+                    byId.erase(id);
+                    lastSent.erase(id);
+                    pending.erase(id);
+                    moveTargets.erase(id);
+                    it = byObj.erase(it);
+                }
+                else ++it;
+            }
+        }
+    }
+
     // After undo/redo: compare the whole editor with what we know and send the differences
     void reconcile() {
         auto editor = LevelEditorLayer::get();
@@ -1945,6 +2039,7 @@ public:
         auto ui = editor->m_editorUI;
 
         this->redrawPeers();
+        if (++scanTick % 4 == 0) this->scanObjects();
 
         std::vector<GameObject*> check;
         if (ui->m_selectedObjects) {
@@ -2010,15 +2105,32 @@ public:
     }
 
     // while joining: apply the host's messages one per frame so the loading screen can show progress
+    // the host's song is only written into the level when it really exists here
+    void applyJoinSong(int sid) {
+        auto editor = LevelEditorLayer::get();
+        if (!editor || !editor->m_level) return;
+        editor->m_level->m_songID = sid;
+        editor->m_level->m_audioTrack = joinTrack;
+        editor->m_level->m_songIDs = joinSongIDs;
+        editor->m_level->m_sfxIDs = joinSfxIDs;
+    }
+
     void finishJoin() {
         joining = false;
         joinQueue.clear();
         Notification::create("Joined the collab!", NotificationIcon::Success)->show();
-        if (joinSong > 0 && !MusicDownloadManager::sharedState()->isSongDownloaded(joinSong)) {
+        if (joinSong <= 0) { // a normal built-in track: the same on every server
+            this->applyJoinSong(0);
+        }
+        else if (MusicDownloadManager::sharedState()->isSongDownloaded(joinSong)) {
+            this->applyJoinSong(joinSong);
+        }
+        else {
             int sid = joinSong;
-            std::string name = joinSongName.empty() ? "Unknown title" : joinSongName;
-            std::string artist = joinSongArtist.empty() ? "" : "\nby " + joinSongArtist;
-            askDownloadSong(sid, joinSongName.empty() ? "Unknown title" : joinSongName, joinSongArtist);
+            askDownloadSong(
+                sid, joinSongName.empty() ? "Unknown title" : joinSongName, joinSongArtist,
+                [this, sid]() { this->applyJoinSong(sid); } // only after a successful download
+            );
         }
     }
 
@@ -2033,7 +2145,12 @@ public:
             auto type = m["type"].asString().unwrapOr("");
             if (type == "settings") {
                 joinObjTotal = std::max(joinObjTotal, (int)m["objs"].asInt().unwrapOr(0));
-                if (m.contains("song")) joinSong = (int)m["song"].asInt().unwrapOr(joinSong);
+                if (m.contains("song")) {
+                    joinSong = (int)m["song"].asInt().unwrapOr(joinSong);
+                    joinTrack = (int)m["track"].asInt().unwrapOr(0);
+                    joinSongIDs = m["songs"].asString().unwrapOr("");
+                    joinSfxIDs = m["sfx"].asString().unwrapOr("");
+                }
                 joinSongName = m["sname"].asString().unwrapOr(joinSongName);
                 joinSongArtist = m["sartist"].asString().unwrapOr(joinSongArtist);
                 auto lname = m["lname"].asString().unwrapOr("");
@@ -2317,6 +2434,7 @@ public:
         c.updateTouches();
         c.updateMoves(dt);
         c.processJoin();
+        c.updatePing();
     }
 
     // Going to a playtest only pauses this node, the session continues afterwards.
@@ -2473,6 +2591,11 @@ void CollabClient::start(std::string const& code) {
     this->resetChat();
     settingsTick = 0;
     lastSettings = settingsSnapshot(LevelEditorLayer::get());
+    baseline.clear(); // what is already in the level now is only sent with "Send my level"
+    if (auto ed = LevelEditorLayer::get(); ed && ed->m_objects) {
+        for (auto obj : CCArrayExt<GameObject*>(ed->m_objects)) baseline.insert(obj);
+    }
+    scanTick = 0;
     active = true;
 
     std::random_device rd;
@@ -2575,12 +2698,14 @@ class SongDownloadScreen : public CCLayerColor {
     std::string m_name;
     float m_elapsed = 0.f;
     CCLabelBMFont* m_status = nullptr;
+    std::function<void()> m_onDone;
 
 public:
-    static void begin(int sid, std::string const& name) {
+    static void begin(int sid, std::string const& name, std::function<void()> onDone = nullptr) {
         auto scene = CCDirector::get()->getRunningScene();
         if (!scene) return;
         auto ret = new SongDownloadScreen();
+        ret->m_onDone = onDone;
         if (ret->init(sid, name)) {
             ret->autorelease();
             scene->addChild(ret, 100001);
@@ -2629,14 +2754,16 @@ public:
             FLAlertLayer::create(
                 "Song downloaded", fmt::format("<cg>Song download complete!</c>\n{}", name), "Continue"
             )->show();
+            if (m_onDone) m_onDone(); // the song exists now: use it
             this->removeFromParent(); // last: this node may be freed now
             return;
         }
         if (m_elapsed > 45.f) {
+            auto done = m_onDone;
             createQuickPopup(
                 "Download failed", "Song download failed.\nRetry?", "No", "Yes",
-                [id, name](FLAlertLayer*, bool yes) {
-                    if (yes) SongDownloadScreen::begin(id, name); // retry: back to the wait screen
+                [id, name, done](FLAlertLayer*, bool yes) {
+                    if (yes) SongDownloadScreen::begin(id, name, done); // retry: back to the wait screen
                 }
             );
             this->removeFromParent();
@@ -2647,12 +2774,12 @@ public:
     }
 };
 
-void askDownloadSong(int sid, std::string name, std::string artist) {
+void askDownloadSong(int sid, std::string name, std::string artist, std::function<void()> onDone) {
     std::string by = artist.empty() ? "" : "\nby " + artist;
     createQuickPopup(
         "Download song?", fmt::format("<cy>{}</c>{}\nSong ID: <cg>{}</c>", name, by, sid), "No", "Yes",
-        [sid, name](FLAlertLayer*, bool yes) {
-            if (yes) SongDownloadScreen::begin(sid, name); // No: simply skip
+        [sid, name, onDone](FLAlertLayer*, bool yes) {
+            if (yes) SongDownloadScreen::begin(sid, name, onDone); // No: simply skip
         }
     );
 }
@@ -2744,6 +2871,7 @@ class $modify(CollabEditor, LevelEditorLayer) {
 
     void removeObject(GameObject* obj, bool noUndo) {
         auto& c = CollabClient::get();
+        if (obj) c.baseline.erase(obj);
         if (obj && c.active) {
             auto it = c.byObj.find(obj);
             if (it != c.byObj.end()) {
